@@ -1,0 +1,39 @@
+{
+  "manifest_version": "0.3",
+  "name": "mac-files",
+  "display_name": "Mac Files",
+  "version": "1.0.1",
+  "description": "Work with the everyday folders on this Mac: Desktop, Downloads, Documents and iCloud Drive. Find, read, save, copy, move and delete with permission, and copy files into Box Drive.",
+  "long_description": "Connects Claude to the everyday folders on this Mac: Desktop, Downloads, Documents and iCloud Drive, as set in a settings file of your own. Finds files by name, type and date (with Spotlight), reads PDF, Word, Excel, PowerPoint, CSV and text in parts, shows pictures and PDF pages, saves files made in the chat, and copies, moves and renames with every copy checked against the original. It can copy files into Box Drive, and reads, moves and deletes nothing there. Deleting always needs a click in a window on the Mac, and items go to a holding area for 30 days (items in iCloud Drive to iCloud's own Recently Deleted); emptying it early needs the same click. The Tresorit folder, the Library, hidden files, applications and key files stay off limits, as does anything on your keep-out list. Every action is written to an access log on this Mac. The connector makes no network connections. Until its built-in self-check has passed on your Mac and you have confirmed your keep-out list there with a click, it can list, find and read but not change anything.",
+  "author": {
+    "name": "Gustavo Alexander-Russo"
+  },
+  "license": "MIT",
+  "icon": "icon.png",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/index.js"
+      ],
+      "env": {}
+    }
+  },
+  "tools": [
+    { "name": "macfiles_list", "description": "Contents of one folder: names, sizes, dates, and whether a file is only in iCloud" },
+    { "name": "macfiles_find", "description": "Find files by name, type and date (date added, date modified) across the places" },
+    { "name": "macfiles_read", "description": "Read PDF, Word, Excel, PowerPoint, CSV and text in parts; show pictures and PDF pages" },
+    { "name": "macfiles_save", "description": "Save a text file, or a small file made in the chat sent in checked parts" },
+    { "name": "macfiles_copy_move", "description": "Copy, move or rename; every copy checked; copy files into Box Drive" },
+    { "name": "macfiles_delete", "description": "Delete, only after a preview and the user's click on the Mac; items go to a holding area" },
+    { "name": "macfiles_restore", "description": "Show the holding area, put items back, or empty it early after the user's click on the Mac" },
+    { "name": "macfiles_status", "description": "Setup, places, Spotlight, permissions, keep-out list, holding area, self-check and access log; confirms the keep-out list after a click on the Mac" }
+  ],
+  "keywords": ["files", "finder", "icloud", "box", "documents"],
+  "compatibility": {
+    "platforms": ["darwin"],
+    "runtimes": { "node": ">=20.0.0" }
+  }
+}
