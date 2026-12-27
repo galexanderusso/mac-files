@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 
-export const VERSION = '1.0.1';
+export const VERSION = '1.1.0';
 
 // A value left blank in the extension panel arrives as an unreplaced "${user_config.x}" placeholder.
 export function clean(v) {
@@ -73,7 +73,8 @@ export function dataDir(home) {
 export const CONNECTOR_FOLDERS = ['MacFilesConnector', 'TresoritConnector', 'MailFilesConnector', 'RustDataSearch'];
 
 // The built-in keep-out list: general words only. The private folders a user keeps out are written in the settings
-// of their own Mac, never in the program; the list is confirmed there by the user's click (see core/setup.js).
+// of their own Mac, never in the program; the whole reach, this list included, is confirmed there by the user's
+// click (see core/setup.js).
 export const DEFAULT_KEEP_OUT = ['recovery code', 'recovery-codes', 'password', 'passwords', 'seed phrase', 'private key', 'wallet', '.env'];
 export const DEFAULT_SKIP = ['target', 'node_modules', 'DerivedData', '__pycache__'];
 
@@ -96,11 +97,12 @@ export function defaultSettings(home) {
     { path: `~/${ICLOUD_REL}`, access: 'full' },
   ];
   const box = findBoxDrive(home);
-  if (box) folders.push({ path: box, access: 'destination' });
+  if (box) folders.push({ path: box, access: 'full' });
   return {
-    about: 'Settings of the Mac Files connector on this Mac. folders: the places Claude may reach (access full, read-only, or destination for Box Drive). keep_out: private folders (a path) and parts of names (a word) that are never reached; capitals and accents do not matter. Add your own private folders to keep_out; Mac Files stays read-only until the list is confirmed by your click in a window on this Mac, and again after the list is changed. skip_folders: build folders left out of find and of walks. Edit by hand or with Claude Code; the connector reads this file when it starts.',
+    about: 'Settings of the Mac Files connector on this Mac. folders: the places Claude may reach (access full or read-only; for Box Drive also destination: folders listed and files copied in, nothing read). keep_out: private folders (a path) and parts of names (a word) that are never reached; capitals and accents do not matter. Add your own private folders to keep_out. tresorit_transfer: true lets Mac Files copy files out of the transfer folder of Tresorit Files. Mac Files stays read-only until all of this is confirmed by your click in a window on this Mac, and again after any of it is changed. skip_folders: build folders left out of find and of walks. Edit by hand or with Claude Code; the connector reads this file when it starts.',
     folders,
     keep_out: [...DEFAULT_KEEP_OUT],
+    tresorit_transfer: false,
     skip_folders: [...DEFAULT_SKIP],
   };
 }
@@ -134,6 +136,7 @@ export function loadSettings(data, home) {
     settings: {
       folders: s.folders,
       keep_out: strList(s.keep_out, [...DEFAULT_KEEP_OUT]),
+      tresorit_transfer: s.tresorit_transfer === true, // only the word true switches it on
       skip_folders: strList(s.skip_folders, [...DEFAULT_SKIP]),
     },
   };

@@ -85,6 +85,8 @@ export function makeFence({ home, data, settings }) {
   // ---- The places of the settings, checked against the built-in refusals ----
   const places = [];
   const placeProblems = [];
+  // Box Drive's own folder, for a place in it: "Library/CloudStorage/Box-Box", whichever folder of it the place is.
+  const boxRootOf = (p) => path.join(cloudStorage, path.relative(cloudStorage, p).split(path.sep)[0]);
   for (const entry of settings ? settings.folders : []) {
     const typed = String(entry && entry.path || '').trim();
     const access = String(entry && entry.access || 'full').trim().toLowerCase();
@@ -101,20 +103,25 @@ export function makeFence({ home, data, settings }) {
     else if (F(at) === F(lib) || F(at) === F(cloudStorage) || F(at) === F(path.join(lib, 'Mobile Documents'))) why = 'it is the Library folder, or a folder of it that holds more than the allowed place';
     else why = builtInReason(at);
     const isBox = strictlyWithin(at, cloudStorage);
-    if (!why && isBox && access !== 'destination') why = 'Box Drive can only be a destination (access "destination")';
     if (!why && !isBox && access === 'destination') why = 'only Box Drive can be a destination';
     if (why) { placeProblems.push(`"${typed}" is not allowed: ${why}`); continue; }
     const icloud = within(at, icloudRoot);
     const name = E(at) === E(icloudRoot) ? 'iCloud Drive'
-      : isBox && path.dirname(at) === cloudStorage ? 'Box Drive'
+      : isBox ? ['Box Drive', path.relative(boxRootOf(at), at)].filter(Boolean).join('/')
       : within(at, realHome) && !within(at, lib) ? `~/${path.relative(realHome, at)}`
       : icloud ? `iCloud Drive/${path.relative(icloudRoot, at)}`
       : at;
-    places.push({ name, typed, abs: at, exists: Boolean(real), access, icloud, box: isBox });
+    places.push({ name, typed, abs: at, exists: Boolean(real), access, icloud, box: isBox, boxRoot: isBox ? boxRootOf(at) : '' });
   }
   // The most specific place wins (a read-only folder inside a full one).
   places.sort((a, b) => b.abs.length - a.abs.length);
 
+  // Tresorit Files' transfer folder: the one narrow exception to "a connector's own working folder". Only when it is
+  // switched on in the settings, only for the two calls that ask for it (listing it, copying files out of it), only
+  // files directly in it, and only for reading. It is never one of the places, so nothing else reaches it.
+  const transferDir = path.join(realHome, 'TresoritConnector', 'transfer');
+  const transferOn = Boolean(settings && settings.tresorit_transfer);
+  const transferPlace = { name: "Tresorit Files' transfer folder", typed: '', abs: transferDir, exists: true, access: 'read-only', icloud: false, box: false, boxRoot: '', transfer: true };
   const placeOf = (real) => places.find((p) => within(real, p.abs)) || null;
 
   // ---- Keep-out list ----
@@ -168,8 +175,8 @@ export function makeFence({ home, data, settings }) {
   // How a path is shown to Claude and in the log: "~/Downloads/x.pdf", "iCloud Drive/x", "Box Drive/x".
   function show(abs) {
     if (within(abs, icloudRoot)) { const r = path.relative(icloudRoot, abs); return r ? `iCloud Drive/${r}` : 'iCloud Drive'; }
-    const box = places.find((p) => p.box && p.name === 'Box Drive' && within(abs, p.abs));
-    if (box) { const r = path.relative(box.abs, abs); return r ? `Box Drive/${r}` : 'Box Drive'; }
+    const box = places.find((p) => p.box && within(abs, p.boxRoot));
+    if (box) { const r = path.relative(box.boxRoot, abs); return r ? `Box Drive/${r}` : 'Box Drive'; }
     if (within(abs, realHome)) { const r = path.relative(realHome, abs); return r ? `~/${r}` : '~'; }
     return abs;
   }
@@ -188,9 +195,9 @@ export function makeFence({ home, data, settings }) {
       const first = p.split('/')[0];
       if (F(first) === F('iCloud Drive')) abs = path.join(icloudRoot, p.slice(first.length));
       else if (F(first) === F('Box Drive')) {
-        const box = places.find((x) => x.box && x.name === 'Box Drive');
+        const box = places.find((x) => x.box);
         if (!box) throw new UserError('Box Drive is not set up as a place on this Mac (see macfiles_status).');
-        abs = path.join(box.abs, p.slice(first.length));
+        abs = path.join(box.boxRoot, p.slice(first.length));
       } else abs = path.join(realHome, p);
     }
     abs = path.normalize(abs);
@@ -200,7 +207,8 @@ export function makeFence({ home, data, settings }) {
 
   // Resolves a path and checks it. Returns { abs, place, rel, exists, lst, isRoot }.
   //   forList: the root of a place may be named (to list it).
-  function resolve(input, { forList = false } = {}) {
+  //   transfer: the call may reach Tresorit Files' transfer folder, if that is switched on.
+  function resolve(input, { forList = false, transfer = false } = {}) {
     const norm = toAbs(input);
     const up = path.dirname(norm);
     let leads = up === norm ? norm : path.join(whereItLeads(up), path.basename(norm));
@@ -208,8 +216,16 @@ export function makeFence({ home, data, settings }) {
     // typed in small letters is the place ~/Downloads (what is allowed is compared exactly).
     try { if (!fs.lstatSync(leads).isSymbolicLink()) leads = realOf(leads) || leads; } catch { /* not there, or not allowed by macOS */ }
     const refuse = (why) => { throw new UserError(`"${input}" cannot be used: ${why}.`); };
-    const place = placeOf(leads);
-    const builtIn = builtInReason(leads);
+    let place = placeOf(leads);
+    if (within(leads, transferDir)) {
+      if (!transferOn) refuse("it is in the working folder of Tresorit Files. Copying files out of its transfer folder is switched off in Mac Files' settings on this Mac (tresorit_transfer)");
+      if (!transfer) refuse("it is in Tresorit Files' transfer folder. Mac Files only lists that folder and copies files out of it; it never writes, moves or deletes anything there (Tresorit Files clears it)");
+      const real = realOf(transferDir);
+      if (real && (E(real) !== E(transferDir) || tresorReal.some((t) => under(real, t)))) refuse("Tresorit Files' transfer folder is not in its usual place");
+      if (path.relative(transferDir, leads).includes(path.sep)) refuse("only files directly in Tresorit Files' transfer folder can be copied, nothing in its subfolders");
+      place = transferPlace;
+    }
+    const builtIn = place && place.transfer ? '' : builtInReason(leads);
     if (builtIn) refuse(builtIn);
     if (!place) refuse('it is outside the places Mac Files may reach (see macfiles_status for the list)');
     const inside = itemReason(leads, place);
@@ -229,6 +245,7 @@ export function makeFence({ home, data, settings }) {
     if (lst && !lst.isFile() && !lst.isDirectory()) refuse('it is not a regular file or folder');
     if (lst && isJunkName(path.basename(leads))) refuse('it is a system file of macOS or a temporary file of another program');
     const isRoot = E(leads) === E(place.abs);
+    if (place.transfer && !isRoot && lst && !lst.isFile()) refuse("only files directly in Tresorit Files' transfer folder can be copied, no folders");
     if (isRoot && !forList) refuse(`it is the place "${place.name}" itself. Choose something inside it`);
     // Use the name exactly as the disk has it when it exists (capitals and accents as stored).
     const abs = lst ? (realOf(leads) || leads) : leads;
@@ -256,7 +273,7 @@ export function makeFence({ home, data, settings }) {
 
   return {
     home: realHome, data: realData, icloudRoot, cloudStorage, tresorRoots: tresorReal, places, placeProblems, keepOut,
-    skipFolders: [...skip], resolve, checkFound, builtInReason, itemReason, placeOf, show: showSafe, visibleName, visibleAt, isSkipFolder,
+    skipFolders: [...skip], transferDir, transferOn, resolve, checkFound, builtInReason, itemReason, placeOf, show: showSafe, visibleName, visibleAt, isSkipFolder,
     under, within, fold, toAbs,
   };
 }

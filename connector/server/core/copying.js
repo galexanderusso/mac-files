@@ -103,10 +103,12 @@ export async function placeStaged(stage, dest, print) {
 }
 
 // A name that is free at `dest`: the name itself, else "name 2.ext", "name 3.ext" (the way Finder numbers copies).
-export async function numbered(dest) {
+// taken: names already given out in the same request.
+export async function numbered(dest, taken = new Set()) {
   const ext = path.extname(dest); const base = path.basename(dest, ext); const dir = path.dirname(dest);
   for (let i = 1; i < 1000; i++) {
     const cand = i === 1 ? dest : path.join(dir, `${base} ${i}${ext}`);
+    if (taken.has(cand.toLowerCase())) continue;
     try { await fsp.lstat(cand); } catch (e) { if (e.code === 'ENOENT') return cand; throw e; }
   }
   throw new UserError(`No free name could be found for "${fence.show(dest)}".`);

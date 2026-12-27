@@ -1,7 +1,7 @@
 // Tool: macfiles_find. Spotlight first, limited to the allowed places; a walk of the folders where Spotlight does not
 // cover a place. Spotlight only finds: every result passes the fence like any other path.
 import { z } from 'zod';
-import { fence, log, fsp, path, fmtSize, fmtDate, parseDate, extOf, looksCloudOnly, recentlyNoted, UserError } from '../core/setup.js';
+import { fence, log, fsp, path, fmtSize, fmtDate, parseDate, extOf, looksCloudOnly, recentlyNoted, testNumber, UserError } from '../core/setup.js';
 import { fold } from '../lib/fence.js';
 import { mdfind, spotlightIndexing, spotlightText, datesAdded, spotlightSwitchedOff } from '../lib/mac.js';
 import { tool, RO } from '../core/server.js';
@@ -31,7 +31,12 @@ async function sampleFile(dir) {
   }
   return null;
 }
+// How long a walk of one place may take.
+const WALK_MS = testNumber('MACFILES_WALK_MS', 25_000);
 export async function modeOf(place, force = false) {
+  // Box Drive is always walked: Box says that Spotlight does not cover it, and though Spotlight knows the files kept on
+  // the Mac, nothing would tell which online-only ones are missing from its answer.
+  if (place.box) return { mode: 'walk', why: 'Spotlight does not cover all of Box Drive', when: Date.now() };
   // (A place where Spotlight did not find the test file is looked at again after ten minutes: it may have been
   // still taking new files in.)
   const known = modes.get(place.abs);
@@ -55,7 +60,7 @@ export async function modeOf(place, force = false) {
 // ---- The tool --------------------------------------------------------------------------------------------------------------
 tool('macfiles_find', {
   title: 'Find files by name, type and date',
-  description: 'Find files and folders across the places (Desktop, Downloads, Documents, iCloud Drive) by name, type and date: date added and date modified. Covers "recent files" (modified_after) and "old downloads" (in ~/Downloads, added_before). Uses Spotlight, with a walk of the folders where Spotlight does not cover a place; nothing is downloaded from iCloud. Never searches inside files. Box Drive is not searched.',
+  description: 'Find files and folders across the places (Desktop, Downloads, Documents, iCloud Drive, Box Drive) by name, type and date: date added and date modified. Covers "recent files" (modified_after) and "old downloads" (in ~/Downloads, added_before). Uses Spotlight, with a walk of the folders where Spotlight does not cover a place; nothing is downloaded. Never searches inside files. This is the route for finding files in Box (also what is new there); if the walk of a very large Box Drive stops early, the reply says so: narrow the search with in.',
   inputSchema: {
     name: z.string().optional().describe('Words of the name; every word must appear (capitals and accents ignored)'),
     types: z.array(z.string()).optional().describe('File endings such as ["pdf","docx"], or "folder"'),
@@ -83,7 +88,7 @@ tool('macfiles_find', {
   if (a.in && a.in.trim()) {
     const t = fence.resolve(a.in, { forList: true });
     if (!t.exists || !t.lst.isDirectory()) throw new UserError(`"${t.shown}" is not a folder.`);
-    if (t.place.access === 'destination') throw new UserError('Box Drive is not searched by Mac Files. Use the Box connector to find things in Box.');
+    if (t.place.access === 'destination') throw new UserError('Box Drive is a destination only in Mac Files\' settings on this Mac: it is not searched.');
     scopes = [{ dir: t.abs, place: t.place }];
   } else scopes = fence.places.filter((p) => p.access !== 'destination' && p.exists && !fence.places.some((o) => o !== p && o.access !== 'destination' && fence.under(p.abs, o.abs) && o.abs !== p.abs)).map((p) => ({ dir: p.abs, place: p }));
 
@@ -112,11 +117,15 @@ tool('macfiles_find', {
     } else used.push(`${fence.show(s.dir)}: walk (${m.why})`);
     if (!paths) {
       paths = [];
-      const queue = [s.dir]; let seen = 0; const until = Date.now() + 25_000;
+      const queue = [s.dir]; let seen = 0; let late = false; const until = Date.now() + WALK_MS;
       while (queue.length && seen < 300_000 && Date.now() < until) {
         const d = queue.shift();
         let ents = [];
-        try { ents = await fsp.readdir(d, { withFileTypes: true }); } catch { continue; }
+        // (A folder of Box Drive may have to be listed from Box first, so the time limit holds for one folder too.)
+        let timer;
+        const limit = new Promise((resolve) => { timer = setTimeout(() => resolve(null), Math.max(1, until - Date.now())); });
+        try { ents = await Promise.race([fsp.readdir(d, { withFileTypes: true }), limit]); } catch { continue; } finally { clearTimeout(timer); }
+        if (!ents) { late = true; break; }
         for (const e of ents) {
           seen++;
           const p = path.join(d, e.name);
@@ -125,7 +134,7 @@ tool('macfiles_find', {
           if ((e.isFile() || e.isDirectory()) && matchesName(e.name) && matchesType(e.name, e.isDirectory())) paths.push(p);
         }
       }
-      if (queue.length) used[used.length - 1] += '; stopped early, the folder is very large: narrow the search with "in"';
+      if (queue.length || late) used[used.length - 1] += '; STOPPED EARLY at the time limit, so not everything there was looked at: narrow the search to a folder with "in"';
     }
     for (let p of [...paths, ...recentlyNoted().filter((r) => fence.under(r, s.dir))]) {
       // Spotlight gives accented letters in their decomposed form; show the name as it is stored on disk.
@@ -159,7 +168,7 @@ tool('macfiles_find', {
   for (const i of shown) {
     const d = i.added && (byAdded || fence.under(i.p, fence.toAbs('~/Downloads'))) ? `added ${fmtDate(i.added)}` : `modified ${fmtDate(i.st.mtimeMs)}`;
     if (i.st.isDirectory()) lines.push(`[FOLDER] ${fence.show(i.p)}/   ${d}`);
-    else lines.push(`[FILE]   ${fence.show(i.p)}   ${fmtSize(i.st.size)}   ${d}${looksCloudOnly(i.st, i.place) ? '   only in iCloud' : ''}`);
+    else lines.push(`[FILE]   ${fence.show(i.p)}   ${fmtSize(i.st.size)}   ${d}${looksCloudOnly(i.st, i.place) ? (i.place.box ? '   online only' : '   only in iCloud') : ''}`);
   }
   if (!items.length) lines.push('Nothing matched. Nothing found is not proof that nothing exists: hidden files, the keep-out list and places outside the settings are never searched.');
   return lines.join('\n');

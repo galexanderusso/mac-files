@@ -176,6 +176,53 @@ export async function isDataless(file) {
   return Number.isFinite(v) && (v & DATALESS) !== 0;
 }
 
+// ---- Fetching a file that is only in the cloud -----------------------------------------------------------------------------
+// Reading such a file makes macOS fetch it (through iCloud or Box Drive). It is read once to its end, with a time limit
+// by its size. Returns '' when it is here, else why not. (In a self-check run, stand-ins/fetch.txt with the word
+// offline stands in for no connection; else the contents come from stand-ins/online/<name>.)
+export async function fetchFile(file, size) {
+  if (STAND_INS) {
+    if (standIn('fetch.txt') === 'offline') return 'no answer from the cloud';
+    try {
+      let b; try { b = fs.readFileSync(path.join(STAND_INS, 'online', path.basename(file))); } catch { b = Buffer.alloc(size); }
+      fs.writeFileSync(file, b);
+      fs.appendFileSync(path.join(STAND_INS, 'fetched.txt'), `${file}\n`);
+      return '';
+    } catch (e) { return String(e.code || e.message); }
+  }
+  return new Promise((resolve) => {
+    const s = fs.createReadStream(file);
+    const timer = setTimeout(() => { s.destroy(); resolve('no answer in time'); }, 60_000 + Math.round(size / 500));
+    s.on('error', (e) => { clearTimeout(timer); resolve(String(e.code || e.message)); });
+    s.on('data', () => {});
+    s.on('end', () => { clearTimeout(timer); resolve(''); });
+  });
+}
+
+// ---- Whether a file has reached Box ----------------------------------------------------------------------------------------
+// macOS keeps, for every item of a cloud folder such as Box Drive's, whether it has been uploaded (the documented keys
+// NSURLUbiquitousItemIsUploaded, ...IsUploading and ...UploadingError). Nothing is asked of Box itself. Returns one of
+// uploaded, uploading, waiting, error, gone or unknown for each path; only uploaded is evidence that it is in Box.
+// (In a self-check run, stand-ins/upload.txt holds the state for every file; without it, uploaded.)
+const UPLOAD_JS = `ObjC.import('Foundation');
+function get(u,k){ const r=Ref(); if(!u.getResourceValueForKeyError(r,$(k),null)) return null; const v=r[0]; if(v===undefined||v===null) return null; try { if (v.isNil()) return null; } catch(e) {} return v; }
+function num(u,k){ const v=get(u,k); return v===null ? '' : String(ObjC.unwrap($(v).description)); }
+function run(argv){ return argv.map((p)=>{ try { const u=$.NSURL.fileURLWithPath(p); if(!$.NSFileManager.defaultManager.fileExistsAtPath(p)) return 'gone';
+  if (get(u,'NSURLUbiquitousItemUploadingErrorKey')!==null) return 'error';
+  const up=num(u,'NSURLUbiquitousItemIsUploadedKey'), ing=num(u,'NSURLUbiquitousItemIsUploadingKey');
+  if (ing==='1') return 'uploading'; if (up==='1') return 'uploaded'; if (up==='0') return 'waiting'; return 'unknown'; } catch(e) { return 'unknown'; } }).join('\\n'); }`;
+export async function uploadStates(paths) {
+  if (STAND_INS) { const s = standIn('upload.txt').trim() || 'uploaded'; return paths.map((p) => (fs.existsSync(p) ? s : 'gone')); }
+  const out = [];
+  for (let i = 0; i < paths.length; i += 300) {
+    const part = paths.slice(i, i + 300);
+    const r = IS_MAC ? await jxa(UPLOAD_JS, part, { timeout: 60_000 }) : { err: true };
+    const vals = r.err ? [] : r.stdout.replace(/\n$/, '').split('\n');
+    for (let k = 0; k < part.length; k++) out.push(/^(uploaded|uploading|waiting|error|gone)$/.test(vals[k] || '') ? vals[k] : 'unknown');
+  }
+  return out;
+}
+
 // ---- Spotlight ----------------------------------------------------------------------------------------------------------
 // MACFILES_SPOTLIGHT=off makes every place use the walk (tests).
 export const spotlightSwitchedOff = () => clean(process.env.MACFILES_SPOTLIGHT).toLowerCase() === 'off';

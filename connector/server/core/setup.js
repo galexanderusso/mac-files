@@ -52,31 +52,40 @@ export function recordSelfCheck(rec) {
 }
 export function requireChecked(what) {
   if (!checkedHere()) throw new UserError(`${what} is not available yet: Mac Files has not passed its self-check on this Mac for version ${VERSION}. Run macfiles_status with self_check set to true. It works on made-up files in the connector's own folder, changes nothing anywhere else and takes under a minute. Until it passes, the connector can list, find and read, but not change anything.`);
-  if (!keepOutConfirmed()) throw new UserError(`${what} is not available yet: the keep-out list in Mac Files' settings has not been confirmed on this Mac${keepOutRecord() ? ' since it was last changed' : ''}. Show the user the keep-out list (macfiles_status). When they want to confirm it, call macfiles_status with confirm_keep_out set to true: a window opens on the Mac, and the list is confirmed only by their click there. Until then the connector can list, find and read, but not change anything.`);
+  if (!reachConfirmed()) throw new UserError(`${what} is not available yet: what Mac Files may reach on this Mac (the places and their access, the pick-up from Tresorit Files, and the keep-out list) has not been confirmed${reachRecord() ? ' since it was last changed or updated' : ''}. Show the user these from macfiles_status. When they want to confirm them, call macfiles_status with confirm_reach set to true: a window opens on the Mac, and they are confirmed only by their click there. Until then the connector can list, find and read, but not change anything.`);
 }
 
-// ---- The keep-out list, confirmed on this Mac ---------------------------------------------------------------------------
-// The private folders a user keeps out are in the settings of their own Mac, not in the program. Until the list as it
-// stands has been confirmed by the user's click in a window of Mac Files on this Mac, the connector only lists, finds
-// and reads. The record holds a fingerprint of the list: a list changed by hand afterwards needs the click again.
-const KEEP_FILE = path.join(DATA, 'keep-out-confirmed.json');
+// ---- The reach, confirmed on this Mac ------------------------------------------------------------------------------------
+// What Mac Files may reach is in the settings of this Mac, not in the program: the places, the access to each (Box Drive
+// included), the pick-up from Tresorit Files' transfer folder, and the keep-out list. Until all of it, as it stands,
+// has been confirmed by the user's click in a window of Mac Files on this Mac, the connector only lists, finds and
+// reads. One click covers the whole. The record holds a fingerprint of it: any change afterwards needs the click again.
+const REACH_FILE = path.join(DATA, 'reach-confirmed.json');
+const OLD_KEEP_FILE = path.join(DATA, 'keep-out-confirmed.json'); // the record of 1.0.1, which covered the keep-out list only
 export const keepOutList = () => (loaded.settings ? loaded.settings.keep_out : []);
-const keepOutFingerprint = () => crypto.createHash('sha256').update(JSON.stringify(keepOutList())).digest('hex');
+export const transferSwitchedOn = () => Boolean(loaded.settings && loaded.settings.tresorit_transfer);
+const reachFingerprint = () => crypto.createHash('sha256').update(JSON.stringify({
+  // The places as the settings name them, and as they are used (where each really leads on this Mac).
+  folders: (loaded.settings ? loaded.settings.folders : []).map((f) => [String((f && f.path) || ''), String((f && f.access) || 'full')]),
+  places: fence.places.map((p) => [p.abs, p.access]).sort((a, b) => (a[0] < b[0] ? -1 : 1)),
+  tresorit_transfer: transferSwitchedOn(),
+  keep_out: keepOutList(),
+})).digest('hex');
 // Entries of the built-in keep-out list that the settings of this Mac lack (a settings file made by an earlier
 // version does not receive entries added to the built-in list since). They are named, never added by themselves.
 export const keepOutMissing = () => DEFAULT_KEEP_OUT.filter((d) => !keepOutList().some((k) => fold(String(k).trim()) === fold(d)));
-export function keepOutRecord() {
-  try { return JSON.parse(fs.readFileSync(KEEP_FILE, 'utf8')); } catch { return null; }
-}
-export function keepOutConfirmed() {
+const readRecord = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+export const reachRecord = () => readRecord(REACH_FILE) || readRecord(OLD_KEEP_FILE);
+export function reachConfirmed() {
   if (!GATE_ON) return true;
-  const r = keepOutRecord();
-  return Boolean(loaded.settings && r && r.fingerprint === keepOutFingerprint() && r.host === os.hostname());
+  const r = readRecord(REACH_FILE);
+  return Boolean(loaded.settings && r && r.fingerprint === reachFingerprint() && r.host === os.hostname());
 }
-export function recordKeepOut() {
-  const tmp = `${KEEP_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ fingerprint: keepOutFingerprint(), entries: keepOutList().length, host: os.hostname(), when: stamp() }, null, 2)}\n`);
-  fs.renameSync(tmp, KEEP_FILE);
+export function recordReach() {
+  const tmp = `${REACH_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify({ fingerprint: reachFingerprint(), places: fence.places.length, keep_out: keepOutList().length, host: os.hostname(), when: stamp() }, null, 2)}\n`);
+  fs.renameSync(tmp, REACH_FILE);
+  fs.rmSync(OLD_KEEP_FILE, { force: true });
 }
 
 // ---- One change at a time ---------------------------------------------------------------------------------------------
@@ -137,8 +146,10 @@ export function fmtSize(n) {
 export const fmtDate = (ms) => stamp(new Date(ms)).slice(0, 16);
 export const extOf = (name) => { const e = path.extname(name).toLowerCase(); return e ? e.slice(1) : ''; };
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// An iCloud item whose contents are only in the cloud: it has a size but no blocks on this disk.
-export const looksCloudOnly = (st, place) => Boolean(place && place.icloud && st && st.isFile() && st.size > 0 && st.blocks === 0);
+// An item in iCloud Drive or Box Drive whose contents are only in the cloud: it has a size but no blocks on this disk.
+export const looksCloudOnly = (st, place) => Boolean(place && (place.icloud || place.box) && st && st.isFile() && st.size > 0 && st.blocks === 0);
+// Items that Box Drive shows as small files, but that live on a website only: the file here is a mere pointer to them.
+export const boxPointer = (place, name) => Boolean(place && place.box && /\.(boxnote|boxcanvas|gdoc|gsheet|gslides)$/i.test(name));
 export const ICLOUD_ASK_BYTES = testNumber('MACFILES_ICLOUD_ASK_BYTES', 100 * 1024 * 1024);
 // Tokens of previews (delete, clear, copy and move) last 15 minutes.
 export const TOKEN_TTL_MS = testNumber('MACFILES_TOKEN_TTL_MS', 15 * 60 * 1000);
@@ -152,7 +163,7 @@ export function parseDate(s, label) {
   return d.getTime();
 }
 
-// Everything inside a folder: files, folders, bytes, the bytes only in iCloud, and the items that the fence would
+// Everything inside a folder: files, folders, bytes, the bytes and files only in the cloud, and the items that the fence would
 // refuse (keep-out names, key files, applications), the hidden items and the links, with a few of their names.
 // Links are never followed. macOS's own clutter (.DS_Store and the like) counts as nothing. The walk stops after
 // 200,000 items, and a folder inside that cannot be opened is named in unopened; in both cases complete is false, and
@@ -161,8 +172,8 @@ export function parseDate(s, label) {
 export async function measure(abs, { most = testNumber('MACFILES_MEASURE_MOST', 200_000) } = {}) {
   const st = await fsp.lstat(abs);
   const top = fence.placeOf(abs);
-  if (!st.isDirectory()) return { type: 'file', complete: true, unopened: [], files: 1, folders: 0, bytes: st.size, cloudBytes: looksCloudOnly(st, top) ? st.size : 0, hidden: 0, hiddenNames: [], refused: [], links: 0, linkNames: [] };
-  const out = { type: 'folder', complete: true, unopened: [], files: 0, folders: 0, bytes: 0, cloudBytes: 0, hidden: 0, hiddenNames: [], refused: [], links: 0, linkNames: [] };
+  if (!st.isDirectory()) return { type: 'file', complete: true, unopened: [], files: 1, folders: 0, bytes: st.size, cloudBytes: looksCloudOnly(st, top) ? st.size : 0, cloudFiles: looksCloudOnly(st, top) ? [{ abs, size: st.size }] : [], pointers: boxPointer(top, path.basename(abs)) ? [abs] : [], hidden: 0, hiddenNames: [], refused: [], links: 0, linkNames: [] };
+  const out = { type: 'folder', complete: true, unopened: [], files: 0, folders: 0, bytes: 0, cloudBytes: 0, cloudFiles: [], pointers: [], hidden: 0, hiddenNames: [], refused: [], links: 0, linkNames: [] };
   const stack = [abs];
   let seen = 0;
   while (stack.length && seen < most) {
@@ -180,7 +191,7 @@ export async function measure(abs, { most = testNumber('MACFILES_MEASURE_MOST', 
       if (why === HIDDEN_WHY) { out.hidden++; if (out.hiddenNames.length < 10) out.hiddenNames.push(rel); continue; }
       if (why) { if (out.refused.length < 50) out.refused.push({ p, why }); continue; }
       if (e.isDirectory()) { out.folders++; stack.push(p); continue; }
-      if (e.isFile()) { out.files++; try { const s2 = await fsp.lstat(p); out.bytes += s2.size; if (looksCloudOnly(s2, place)) out.cloudBytes += s2.size; } catch { /* gone */ } }
+      if (e.isFile()) { out.files++; try { const s2 = await fsp.lstat(p); out.bytes += s2.size; if (looksCloudOnly(s2, place)) { out.cloudBytes += s2.size; out.cloudFiles.push({ abs: p, size: s2.size }); } if (boxPointer(place, e.name)) out.pointers.push(p); } catch { /* gone */ } }
     }
   }
   out.complete = stack.length === 0 && !out.unopened.length;

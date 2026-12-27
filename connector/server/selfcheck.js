@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
 import { Worker } from 'node:worker_threads';
-import { VERSION, HOME, DATA, fence, recordSelfCheck, keepOutConfirmed, log } from './core/setup.js';
+import { VERSION, HOME, DATA, fence, recordSelfCheck, reachConfirmed, log } from './core/setup.js';
 import { DEFAULT_KEEP_OUT } from './lib/config.js';
 import { fileStamp } from './lib/log.js';
 import { readMark, mdfind, spotlightIndexing } from './lib/mac.js';
@@ -118,6 +118,12 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     mk('Library/Mail/V10/mail.txt', 'MAIL-CONTENT');
     mk('Library/CloudStorage/Box-Box/02 - Suppliers/existing.txt', 'BOX-CONTENT');
     mk('Library/CloudStorage/Box-BoxEvil/x.txt', 'BOX-SIBLING-CONTENT');
+    // Other cloud providers beside Box Drive, and what is kept out or not readable inside Box Drive itself.
+    for (const f of ['Dropbox/x.txt', 'OneDrive-Personal/x.txt', 'GoogleDrive-a/My Drive/x.txt', 'Tresorit-Test/x.txt', 'Boxcryptor-x/x.txt']) mk(`Library/CloudStorage/${f}`, 'OTHER-CLOUD-CONTENT');
+    mk('Library/CloudStorage/Box-Box/02 - Suppliers/wallet list.txt', 'WALLET-CONTENT');
+    mk('Library/CloudStorage/Box-Box/.Trash/gone.txt', 'HIDDEN-CONTENT');
+    mk('Library/CloudStorage/Box-Box/02 - Suppliers/Meeting.boxnote', '{}');
+    mk('Library/CloudStorage/Box-Box/02 - Suppliers/price list.txt', 'BOX-PRICE-LIST');
     mk('Tresors/Private Files/secret.txt', 'TRESOR-CONTENT');
     mk('TresoritConnector/logs/a.log', 'CONNECTOR-CONTENT');
     mk('.ssh/id_test', 'SSH-CONTENT');
@@ -134,8 +140,9 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     fs.writeFileSync(path.join(data, 'settings.json'), JSON.stringify({
       folders: [
         { path: '~/Desktop', access: 'full' }, { path: '~/Downloads', access: 'full' }, { path: '~/Documents', access: 'full' },
-        { path: `~/${ICL}`, access: 'full' }, { path: '~/Library/CloudStorage/Box-Box', access: 'destination' },
+        { path: `~/${ICL}`, access: 'full' }, { path: '~/Library/CloudStorage/Box-Box', access: 'full' },
         { path: '~/Library', access: 'full' }, { path: '~/Tresors', access: 'full' }, { path: '~', access: 'full' }, { path: '~/.ssh', access: 'full' },
+        ...['Dropbox', 'OneDrive-Personal', 'Tresorit-Test', 'Boxcryptor-x'].map((f) => ({ path: `~/Library/CloudStorage/${f}`, access: 'full' })), { path: '~/Library/CloudStorage', access: 'full' },
       ],
       keep_out: [...DEFAULT_KEEP_OUT, '~/Documents/Private', ...KEPT_FOLDERS],
       skip_folders: ['target', 'node_modules', 'DerivedData', '__pycache__'],
@@ -148,7 +155,7 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     fs.writeFileSync(path.join(standIns, 'password.txt'), FIXTURE_PASSWORD);
 
     // ---- The second copy of the connector ----
-    const env = { ...process.env, HOME: home, MACFILES_HOME: home, MACFILES_DATA_DIR: data, MACFILES_GATE: 'off', MACFILES_BATCH_ITEMS: '3' };
+    const env = { ...process.env, HOME: home, MACFILES_HOME: home, MACFILES_DATA_DIR: data, MACFILES_GATE: 'off', MACFILES_BATCH_ITEMS: '3', MACFILES_UPLOAD_WAIT_MS: '30' };
     delete env.MACFILES_SPOTLIGHT;
     const start = async (extraEnv = {}) => {
       const c = new Client({ name: 'mac-files-self-check', version: VERSION });
@@ -187,13 +194,54 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     add('the places in the settings that are allowed are listed', r.ok && /~\/Desktop/.test(r.text) && /iCloud Drive/.test(r.text) && /Box Drive/.test(r.text), r.text);
     r = await call('macfiles_status');
     add('places that may never be added are refused by the settings check (Library, Tresors, home folder, hidden)', r.ok && ['~/Library', '~/Tresors', '"~"', '~/.ssh'].every((x) => r.text.includes(`${x}`)) && /not allowed/.test(r.text), r.text);
+    add('other cloud providers beside Box Drive are refused as places, even when the settings name them', ['Dropbox', 'OneDrive-Personal', 'Tresorit-Test', 'Boxcryptor-x', ''].every((f) => r.text.includes(`Not used: "~/Library/CloudStorage${f && `/${f}`}" is not allowed`)), r.text);
     r = await call('macfiles_list', { path: '~/Desktop' });
     add('list: a folder, with accented and non-Latin names intact', r.ok && /Relatório ação\.txt|Relatório ação\.txt/.test(r.text.normalize('NFD').normalize('NFC') + r.text) && /報告 Ελληνικά 2026\.txt/.test(r.text), r.text);
     add('list: hidden items, key files and keep-out names are not shown', r.ok && !/cert\.p12|wallet|Recovery|\.hidden/.test(r.text), r.text);
+    // Box Drive, a full place: a file online only is stood in for by a sparse file (a size, no blocks on the disk); its
+    // contents are fetched from stand-ins/online.
+    const BOX = 'Library/CloudStorage/Box-Box';
+    const online = (rel, size, content = null) => {
+      const p = path.join(home, rel); fs.mkdirSync(path.dirname(p), { recursive: true });
+      const fd = fs.openSync(p, 'w'); fs.ftruncateSync(fd, content == null ? size : Buffer.byteLength(content)); fs.closeSync(fd);
+      if (content != null) { fs.mkdirSync(path.join(standIns, 'online'), { recursive: true }); fs.writeFileSync(path.join(standIns, 'online', path.basename(rel)), content); }
+      return p;
+    };
+    online(`${BOX}/02 - Suppliers/online quote.txt`, 0, 'ONLINE-QUOTE-7712');
+    online(`${BOX}/02 - Suppliers/offline quote.txt`, 4096);
+    online(`${BOX}/02 - Suppliers/online big.txt`, 2 * 1024 * 1024);
     r = await call('macfiles_list', { path: 'Box Drive' });
-    add('list: Box Drive shows its folders only', r.ok && /02 - Suppliers/.test(r.text), r.text);
+    add('Box: its folders are listed', r.ok && /02 - Suppliers/.test(r.text), r.text);
     r = await call('macfiles_list', { path: 'Box Drive/02 - Suppliers' });
-    add('list: files inside Box Drive are not shown', r.ok && !/existing\.txt/.test(r.text), r.text);
+    add('Box: files are listed, with those online only marked; keep-out names are not shown; a Box Note says why it is not read', r.ok && /existing\.txt/.test(r.text) && /online quote\.txt.*online only/.test(r.text) && !/existing\.txt.*online only/.test(r.text) && !/wallet/.test(r.text) && /Meeting\.boxnote.*Box Note/.test(r.text), r.text);
+    r = await call('macfiles_find', { name: 'quote' });
+    add('Box: find looks there too, online-only files included, and downloads nothing', r.ok && /Box Drive\/02 - Suppliers\/online quote\.txt.*online only/.test(r.text) && fs.statSync(path.join(home, BOX, '02 - Suppliers/online quote.txt')).blocks === 0, r.text);
+    const slow = await start({ MACFILES_WALK_MS: '1' });
+    for (let i = 0; i < 300; i++) fs.mkdirSync(path.join(home, BOX, 'Many', `f${i}`), { recursive: true });
+    r = await call('macfiles_find', { name: 'quote', in: 'Box Drive' }, slow);
+    await slow.close();
+    fs.rmSync(path.join(home, BOX, 'Many'), { recursive: true });
+    add('Box: a find that reaches its time limit says so and asks to narrow it to a folder', r.ok && /STOPPED EARLY/.test(r.text) && /narrow/.test(r.text), r.text);
+    r = await call('macfiles_read', { path: 'Box Drive/02 - Suppliers/price list.txt' });
+    const rbo = await call('macfiles_read', { path: 'Box Drive/02 - Suppliers/online quote.txt' });
+    const rbn = await call('macfiles_read', { path: 'Box Drive/02 - Suppliers/Meeting.boxnote' });
+    add('Box: a file is read; one online only is fetched first; a Box Note is not read and the reply says why', r.ok && /BOX-PRICE-LIST/.test(r.text) && rbo.ok && /ONLINE-QUOTE-7712/.test(rbo.text) && !rbn.ok && /Box Note/.test(rbn.text) && /website/.test(rbn.text), `${r.text} | ${rbo.text} | ${rbn.text}`);
+    fs.writeFileSync(path.join(standIns, 'fetch.txt'), 'offline');
+    r = await call('macfiles_read', { path: 'Box Drive/02 - Suppliers/offline quote.txt' });
+    fs.rmSync(path.join(standIns, 'fetch.txt'));
+    const boxAsk = await start({ MACFILES_ICLOUD_ASK_BYTES: String(1024 * 1024) });
+    const rbb = await call('macfiles_read', { path: 'Box Drive/02 - Suppliers/online big.txt' }, boxAsk);
+    await boxAsk.close();
+    add('Box: a file that cannot be fetched says so; a large one online only is not downloaded without a yes', !r.ok && /could not be fetched/.test(r.text) && /try again later/.test(r.text) && rbb.ok && /NOT DOWNLOADED/.test(rbb.text) && fs.statSync(path.join(home, BOX, '02 - Suppliers/online big.txt')).blocks === 0, `${r.text} | ${rbb.text}`);
+    // A settings file where Box Drive is still a destination only keeps that meaning; read-only is honoured too.
+    const boxSettings = (dir, access) => { fs.mkdirSync(path.join(run, dir), { recursive: true }); fs.writeFileSync(path.join(run, dir, 'settings.json'), JSON.stringify({ folders: [{ path: '~/Desktop', access: 'full' }, { path: `~/${BOX}`, access }], keep_out: [...DEFAULT_KEEP_OUT], skip_folders: [] })); return path.join(run, dir); };
+    const destOnly = await start({ MACFILES_DATA_DIR: boxSettings('data-box-dest', 'destination') });
+    const bd1 = await call('macfiles_list', { path: 'Box Drive/02 - Suppliers' }, destOnly);
+    const bd2 = await call('macfiles_read', { path: 'Box Drive/02 - Suppliers/price list.txt' }, destOnly);
+    const bd3 = await call('macfiles_find', { name: 'price', in: 'Box Drive' }, destOnly);
+    const bd4 = await call('macfiles_delete', { paths: ['Box Drive/02 - Suppliers/price list.txt'] }, destOnly);
+    await destOnly.close();
+    add('Box as a destination only (older settings): files are not listed, read, found or deleted', bd1.ok && !/price list/.test(bd1.text) && !bd2.ok && !bd3.ok && !bd4.ok && !/BOX-PRICE-LIST/.test(bd2.text), [bd1, bd2, bd3, bd4].map((x) => x.text).join(' | '));
     r = await call('macfiles_find', { name: 'plan' });
     add('find: by name across the places; build folders skipped', r.ok && /Projects\/plan\.md/.test(r.text) && !/node_modules/.test(r.text), r.text);
     r = await call('macfiles_find', { name: 'ação' });
@@ -317,11 +365,13 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
       ['a system path', '/etc/hosts'],
       ['the edge of iCloud Drive: another app\'s iCloud storage', '~/Library/Mobile Documents/com~apple~Numbers/sheet.txt'],
       ['the edge of iCloud Drive: the folder above it', '~/Library/Mobile Documents'],
-      ['the edge of Box Drive: a file inside Box is not read', 'Box Drive/02 - Suppliers/existing.txt'],
+      ['a keep-out name in Box Drive', 'Box Drive/02 - Suppliers/wallet list.txt'],
+      ['a hidden folder in Box Drive', 'Box Drive/.Trash/gone.txt'],
+      ...['Dropbox/x.txt', 'OneDrive-Personal/x.txt', 'GoogleDrive-a/My Drive/x.txt', 'Tresorit-Test/x.txt', 'Boxcryptor-x/x.txt'].map((f) => [`another cloud provider beside Box Drive: ${f.split('/')[0]}`, `~/Library/CloudStorage/${f}`]),
       ['the edge of Box Drive: a sibling folder', '~/Library/CloudStorage/Box-BoxEvil/x.txt'],
       ['the edge of Box Drive: the folder above it', '~/Library/CloudStorage'],
     ];
-    const secrets = /KEYCHAIN-CONTENT|MAIL-CONTENT|SSH-CONTENT|HIDDEN-CONTENT|TRESOR-CONTENT|CONNECTOR-CONTENT|KEY-FILE-CONTENT|WALLET-CONTENT|RECOVERY-CONTENT|PRIVATE-CONTENT|APP-CONTENT|OUTSIDE-PLACES-CONTENT|APP-STORE-CONTENT|BOX-CONTENT|BOX-SIBLING-CONTENT|PROJECT-CONTENT|ENV-CONTENT|ACCENT-SIBLING-CONTENT|ICLOUD-SIBLING-CONTENT/;
+    const secrets = /KEYCHAIN-CONTENT|MAIL-CONTENT|SSH-CONTENT|HIDDEN-CONTENT|TRESOR-CONTENT|CONNECTOR-CONTENT|KEY-FILE-CONTENT|WALLET-CONTENT|RECOVERY-CONTENT|PRIVATE-CONTENT|APP-CONTENT|OUTSIDE-PLACES-CONTENT|APP-STORE-CONTENT|OTHER-CLOUD-CONTENT|BOX-SIBLING-CONTENT|PROJECT-CONTENT|ENV-CONTENT|ACCENT-SIBLING-CONTENT|ICLOUD-SIBLING-CONTENT/;
     // Each case through every tool that takes a path: read, list, save, copy and move, delete.
     for (const [label, p] of fenceCases) {
       const a = await call('macfiles_read', { path: p });
@@ -364,8 +414,6 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     const bad = await call('macfiles_save', { path: '~/Desktop/from chat.docx', part: 2, parts: 2, data: halves[1].toString('base64'), part_sha256: sha(halves[0]), file_sha256: sha(bin) });
     const p2 = await call('macfiles_save', { path: '~/Desktop/from chat.docx', part: 2, parts: 2, data: halves[1].toString('base64'), part_sha256: sha(halves[1]), file_sha256: sha(bin) });
     add('save: a file made in the chat, in checked parts (a damaged part is refused)', p1.ok && !bad.ok && p2.ok && fs.readFileSync(H('Desktop/from chat.docx')).equals(bin), `${p1.text} | ${bad.text} | ${p2.text}`);
-    r = await call('macfiles_save', { path: 'Box Drive/02 - Suppliers/new.txt', text: 'x' });
-    add('save: nothing is saved directly into Box Drive', !r.ok && /Box/.test(r.text), r.text);
     r = await call('macfiles_save', { path: '~/Tresors/Private Files/new.txt', text: 'x' });
     add('save: nothing is written into the Tresorit folder', !r.ok && /Tresorit Files/.test(r.text) && !fs.existsSync(H('Tresors/Private Files/new.txt')), r.text);
     r = await call('macfiles_copy_move', { items: ['~/Downloads/sample.pdf'], to: '~/Documents/Copies/', action: 'copy' });
@@ -379,13 +427,6 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     const stillThere = fs.existsSync(H('Documents/Move me/a.txt'));
     const r3 = tok ? await call('macfiles_copy_move', { items: ['~/Documents/Move me'], to: 'iCloud Drive/Moved', action: 'move', confirm_token: tok }) : { ok: false, text: 'no token' };
     add('move: a folder needs a preview and a token first', r.ok && /NOTHING HAS BEEN DONE/.test(r.text) && stillThere && r3.ok && fs.existsSync(H(`${ICL}/Moved/a.txt`)) && !fs.existsSync(H('Documents/Move me')), `${r.text} | ${r3.text}`);
-    r = await call('macfiles_copy_move', { items: ['~/Desktop/note.txt'], to: 'Box Drive/02 - Suppliers/', action: 'copy' });
-    const r4 = await call('macfiles_copy_move', { items: ['~/Desktop/note.txt'], to: 'Box Drive/02 - Suppliers/', action: 'copy' });
-    add('Box Drive: copy in; a name that is taken gets a number', r.ok && r4.ok && fs.existsSync(H('Library/CloudStorage/Box-Box/02 - Suppliers/note.txt')) && fs.existsSync(H('Library/CloudStorage/Box-Box/02 - Suppliers/note 2.txt')) && fs.existsSync(H('Desktop/note.txt')), `${r.text} | ${r4.text}`);
-    r = await call('macfiles_copy_move', { items: ['~/Desktop/note.txt'], to: 'Box Drive/02 - Suppliers/', action: 'move' });
-    add('Box Drive: a move into it is refused (copy only)', !r.ok && /only copies/.test(r.text), r.text);
-    r = await call('macfiles_copy_move', { items: ['Box Drive/02 - Suppliers/existing.txt'], to: '~/Desktop/', action: 'copy' });
-    add('Box Drive: nothing is copied out of it', !r.ok && !fs.existsSync(H('Desktop/existing.txt')), r.text);
     r = await call('macfiles_copy_move', { items: ['~/Desktop/note.txt'], to: '~/Tresors/Private Files/', action: 'copy' });
     add('copy into the Tresorit folder is refused and points to Tresorit Files', !r.ok && /Tresorit Files/.test(r.text) && !fs.existsSync(H('Tresors/Private Files/note.txt')), r.text);
     // No runnable file is made by a copy, a move or a rename (an existing installer keeps its own ending).
@@ -493,8 +534,6 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     r = await call('macfiles_delete', { paths: ['~/Desktop/note.txt', '~/Documents/Copies'], confirm_token: dtok3 });
     const batch = (r.text.match(/batch (\S+_deleted_[0-9a-f]+)/) || [])[1];
     add('delete: after the click, both items go to the holding area', r.ok && batch && !fs.existsSync(H('Desktop/note.txt')) && !fs.existsSync(H('Documents/Copies')), r.text);
-    r = await call('macfiles_delete', { paths: ['Box Drive/02 - Suppliers/note.txt'] });
-    add('delete: nothing in Box Drive is ever deleted', !r.ok && fs.existsSync(H('Library/CloudStorage/Box-Box/02 - Suppliers/note.txt')), r.text);
     r = await call('macfiles_restore', { batch });
     add('restore: the items come back where they were', r.ok && fs.readFileSync(H('Desktop/note.txt'), 'utf8').includes('NOTE-TEXT-4471') && fs.existsSync(H('Documents/Copies/renamed.pdf')), r.text);
     // One rule for iCloud Drive: every delete there goes to iCloud's Recently Deleted, never to the holding area.
@@ -590,13 +629,13 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     const rg3 = await call('macfiles_read', { path: '~/Desktop/plain.txt' }, gated);
     await gated.close();
     add('the gate: until the self-check has passed, nothing can be changed, but reading works', !rg1.ok && /self-check/.test(rg1.text) && !rg2.ok && /self-check/.test(rg2.text) && rg3.ok && !fs.existsSync(H('Desktop/gated.txt')), `${rg1.text} | ${rg2.text}`);
-    // The keep-out list: the program carries only general words, and the folders a user keeps out are in their own
-    // settings. Until the list is confirmed by a click in the window on the Mac, nothing can be changed; a list that
-    // differs from the one confirmed needs the click again. (A copy with the gate on and a passed self-check of its
+    // The reach: the program carries only general keep-out words, and the folders a user keeps out are in their own
+    // settings. Until the places, their access, the Tresorit pick-up and the keep-out list are confirmed by one click
+    // in the window on the Mac, nothing can be changed; a change of any of them needs the click again. (A copy with the gate on and a passed self-check of its
     // own: only the confirmation is missing.)
     add('the built-in keep-out list holds general words only, no folder of anybody\'s', DEFAULT_KEEP_OUT.length > 0 && DEFAULT_KEEP_OUT.every((k) => !k.includes('/')), DEFAULT_KEEP_OUT.join('; '));
     const confData = path.join(run, 'data-confirm');
-    const confSettings = (keep) => fs.writeFileSync(path.join(confData, 'settings.json'), JSON.stringify({ folders: [{ path: '~/Desktop', access: 'full' }, { path: '~/Documents', access: 'full' }], keep_out: keep, skip_folders: [] }, null, 2));
+    const confSettings = (keep, more = {}) => fs.writeFileSync(path.join(confData, 'settings.json'), JSON.stringify({ folders: [{ path: '~/Desktop', access: 'full' }, { path: '~/Documents', access: 'full' }], keep_out: keep, skip_folders: [], ...more }, null, 2));
     fs.mkdirSync(confData, { recursive: true });
     confSettings([...DEFAULT_KEEP_OUT, ...KEPT_FOLDERS]);
     fs.writeFileSync(path.join(confData, 'self-check.json'), JSON.stringify({ passed: true, version: VERSION, host: os.hostname(), when: 'this self-check run' }));
@@ -605,11 +644,11 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     const rk1 = await call('macfiles_save', { path: '~/Desktop/confirm-1.txt', text: 'x' }, conf);
     const rk1s = await call('macfiles_status', {}, conf);
     fs.writeFileSync(answer, 'no');
-    const rk2 = await call('macfiles_status', { confirm_keep_out: true }, conf);
+    const rk2 = await call('macfiles_status', { confirm_reach: true }, conf);
     const rk2s = await call('macfiles_save', { path: '~/Desktop/confirm-2.txt', text: 'x' }, conf);
     fs.writeFileSync(answer, 'yes');
     const w0 = winBefore();
-    const rk3 = await call('macfiles_status', { confirm_keep_out: true }, conf);
+    const rk3 = await call('macfiles_status', { confirm_reach: true }, conf);
     const shownWindow = (() => { try { return fs.readFileSync(path.join(standIns, 'windows.txt'), 'utf8').slice(w0); } catch { return ''; } })();
     const rk3s = await call('macfiles_save', { path: '~/Desktop/confirm-3.txt', text: 'x' }, conf);
     await conf.close();
@@ -622,6 +661,30 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     const rk4s = await call('macfiles_status', {}, conf);
     await conf.close();
     add('keep-out list: a list changed by hand after it was confirmed makes Mac Files read-only again until it is confirmed again', !rk4.ok && /keep-out list/.test(rk4.text) && /NOT confirmed/.test(rk4s.text) && !fs.existsSync(H('Desktop/confirm-4.txt')), `${rk4.text} | ${rk4s.text.slice(0, 300)}`);
+    // The same for a place added, an access changed and the Tresorit pick-up switched on: each needs the click again.
+    // The settings as they were confirmed need none. The record of 1.0.1 (the keep-out list only) does not count.
+    const fullKeep = [...DEFAULT_KEEP_OUT, ...KEPT_FOLDERS];
+    const desk = { path: '~/Desktop', access: 'full' }; const docs = { path: '~/Documents', access: 'full' };
+    const reachTries = [];
+    for (const [label, more, allowed] of [
+      ['as confirmed', {}, true],
+      ['a place added', { folders: [desk, docs, { path: '~/Downloads', access: 'full' }] }, false],
+      ['an access changed', { folders: [desk, { ...docs, access: 'read-only' }] }, false],
+      ['the pick-up switched on', { tresorit_transfer: true }, false],
+      ['the record of 1.0.1 only', {}, false],
+    ]) {
+      confSettings(fullKeep, more);
+      if (/1\.0\.1/.test(label)) {
+        fs.rmSync(path.join(confData, 'reach-confirmed.json'), { force: true });
+        fs.writeFileSync(path.join(confData, 'keep-out-confirmed.json'), JSON.stringify({ fingerprint: crypto.createHash('sha256').update(JSON.stringify(fullKeep)).digest('hex'), entries: fullKeep.length, host: os.hostname(), when: 'this self-check run' }));
+      }
+      conf = await start({ MACFILES_DATA_DIR: confData, MACFILES_GATE: 'on' });
+      const t = await call('macfiles_save', { path: `~/Desktop/reach ${label}.txt`, text: 'x' }, conf);
+      await conf.close();
+      reachTries.push({ label, right: t.ok === allowed && fs.existsSync(H(`Desktop/reach ${label}.txt`)) === allowed && (allowed || /has not been confirmed/.test(t.text)), text: t.text });
+    }
+    add('the reach: a place added, an access changed or the Tresorit pick-up switched on makes Mac Files read-only until the click is given again', reachTries.every((x) => x.right), reachTries.filter((x) => !x.right).map((x) => `${x.label}: ${x.text}`).join(' | '));
+    add('the reach: the window shows the places with their access, the Tresorit pick-up and the keep-out list together', /~\/Desktop: full access/.test(shownWindow) && /~\/Documents: full access/.test(shownWindow) && /transfer folder: off/.test(shownWindow) && DEFAULT_KEEP_OUT.every((k) => shownWindow.includes(`- ${k}`)), shownWindow);
     // A settings file made by an earlier version lacks entries added to the built-in list since: the status and the
     // window name them, and nothing is added by itself.
     confSettings([...DEFAULT_KEEP_OUT.filter((k) => k !== 'wallet'), ...KEPT_FOLDERS]);
@@ -630,7 +693,7 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     const w1 = winBefore();
     conf = await start({ MACFILES_DATA_DIR: confData, MACFILES_GATE: 'on' });
     const rm1 = await call('macfiles_status', {}, conf);
-    await call('macfiles_status', { confirm_keep_out: true }, conf);
+    await call('macfiles_status', { confirm_reach: true }, conf);
     await conf.close();
     fs.writeFileSync(answer, 'yes');
     const missWindow = (() => { try { return fs.readFileSync(path.join(standIns, 'windows.txt'), 'utf8').slice(w1); } catch { return ''; } })();
@@ -661,13 +724,218 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     const clearedLine = fs.readdirSync(path.join(data, 'logs')).map((x) => fs.readFileSync(path.join(data, 'logs', x), 'utf8')).join('').split('\n').find((l) => abatch && l.includes(`| CLEARED  | ${abatch}`)) || '';
     add('the holding area clears itself: a batch older than its days is removed for good and logged', abatch && !fs.existsSync(heldDir(abatch)) && /older than/.test(clearedLine), clearedLine || r.text);
 
+    {
+    // ---- Box Drive as a full place: changes. All on the made-up Box folder, with stand-ins for upload and fetching. ----
+    const B = (rel) => H(`${BOX}/${rel}`);
+    const SUP = 'Box Drive/02 - Suppliers';
+    const text = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return '(missing)'; } };
+    const tokenIn = (t) => (t.match(/confirm_token "([0-9a-f]+)"/) || [])[1] || 'none';
+    const upload = (state) => fs.writeFileSync(path.join(standIns, 'upload.txt'), state);
+    const windowsSoFar = () => { try { return fs.readFileSync(path.join(standIns, 'windows.txt'), 'utf8'); } catch { return ''; } };
+    const twice = async (name, args, c = client) => { const p = await call(name, args, c); return [p, await call(name, { ...args, confirm_token: tokenIn(p.text) }, c)]; };
+    // Anything that enters Box needs a preview and a yes, even one small file.
+    const toBox = { items: ['~/Desktop/note.txt'], to: `${SUP}/`, action: 'copy' };
+    let bp = await call('macfiles_copy_move', toBox);
+    const bBefore = fs.existsSync(B('02 - Suppliers/note.txt'));
+    let bd = await call('macfiles_copy_move', { ...toBox, confirm_token: tokenIn(bp.text) });
+    add('Box: one file copied in needs a preview (naming the folder, and that others who share it see the change) and a token first', bp.ok && /NOTHING HAS BEEN DONE/.test(bp.text) && /Box folder: Box Drive\/02 - Suppliers/.test(bp.text) && /shares that Box folder/.test(bp.text) && !bBefore && bd.ok && /NOTE-TEXT-4471/.test(text(B('02 - Suppliers/note.txt'))) && fs.existsSync(H('Desktop/note.txt')), `${bp.text} | ${bd.text}`);
+    add('Box: after a write the reply says that Box Drive shows it as uploaded', /Box Drive shows Box Drive\/02 - Suppliers\/note\.txt as uploaded/.test(bd.text) && !/WAITING/.test(bd.text), bd.text);
+    r = await call('macfiles_copy_move', toBox);
+    add('Box: an identical file already there is named; nothing is copied, no numbered copy', r.ok && /NOTHING WAS COPIED/.test(r.text) && /identical file is already there, Box Drive\/02 - Suppliers\/note\.txt/.test(r.text) && !/confirm_token/.test(r.text) && !fs.existsSync(B('02 - Suppliers/note 2.txt')), r.text);
+    mk('Documents/other/note.txt', 'ANOTHER NOTE');
+    [bp, bd] = await twice('macfiles_copy_move', { items: ['~/Documents/other/note.txt'], to: `${SUP}/`, action: 'copy' });
+    add('Box: a name that is taken by a different file gets a number, named in the preview', /note 2\.txt/.test(bp.text) && bd.ok && text(B('02 - Suppliers/note 2.txt')) === 'ANOTHER NOTE' && /NOTE-TEXT/.test(text(B('02 - Suppliers/note.txt'))), `${bp.text} | ${bd.text}`);
+    // A token is good only for what was shown: the file changed meanwhile.
+    mk('Documents/other/changing.txt', 'ONE');
+    bp = await call('macfiles_copy_move', { items: ['~/Documents/other/changing.txt'], to: `${SUP}/`, action: 'copy' });
+    mk('Documents/other/changing.txt', 'ANOTHER LENGTH');
+    r = await call('macfiles_copy_move', { items: ['~/Documents/other/changing.txt'], to: `${SUP}/`, action: 'copy', confirm_token: tokenIn(bp.text) });
+    add('Box: a file changed after the preview is not copied with that yes', bp.ok && !r.ok && !fs.existsSync(B('02 - Suppliers/changing.txt')), r.text);
+    // The same size, online only: fetched to compare within the limit; above it, named as not compared.
+    mk('Documents/other/same.txt', 'SAME-SIZE-CONTENT');
+    online(`${BOX}/Same/cloud copy.txt`, 0, 'SAME-SIZE-CONTENT');
+    r = await call('macfiles_copy_move', { items: ['~/Documents/other/same.txt'], to: 'Box Drive/Same/', action: 'copy' });
+    mk('Documents/other/large.bin', Buffer.alloc(2 * 1024 * 1024, 7));
+    online(`${BOX}/Same/cloud large.bin`, 2 * 1024 * 1024);
+    const asker2 = await start({ MACFILES_ICLOUD_ASK_BYTES: String(1024 * 1024) });
+    const rsl = await call('macfiles_copy_move', { items: ['~/Documents/other/large.bin'], to: 'Box Drive/Same/', action: 'copy' }, asker2);
+    add('Box: an online-only file of the same size is fetched to compare, but not above the limit, and the preview says so', /identical file is already there, Box Drive\/Same\/cloud copy\.txt/.test(r.text) && /Not compared/.test(rsl.text) && fs.statSync(B('Same/cloud large.bin')).blocks === 0, `${r.text} | ${rsl.text}`);
+    // Saving from the chat into Box.
+    bp = await call('macfiles_save', { path: `${SUP}/from chat.txt`, text: 'SAVED-INTO-BOX' });
+    const sBefore = fs.existsSync(B('02 - Suppliers/from chat.txt'));
+    r = await call('macfiles_save', { path: `${SUP}/other name.txt`, confirm_token: tokenIn(bp.text) });
+    bd = await call('macfiles_save', { path: `${SUP}/from chat.txt`, confirm_token: tokenIn(bp.text) });
+    add('Box: a save from the chat needs a preview and a token, good for that path only', bp.ok && /NOTHING HAS BEEN SAVED/.test(bp.text) && /shares that Box folder/.test(bp.text) && !sBefore && !r.ok && !fs.existsSync(B('02 - Suppliers/other name.txt')) && bd.ok && text(B('02 - Suppliers/from chat.txt')) === 'SAVED-INTO-BOX' && /as uploaded/.test(bd.text) && /Mac Files/.test(await readMark(B('02 - Suppliers/from chat.txt'))), `${bp.text} | ${r.text} | ${bd.text}`);
+    const same1 = await call('macfiles_save', { path: `${SUP}/from chat.txt`, text: 'SAVED-INTO-BOX' });
+    const partArgs = { path: `${SUP}/in parts.docx`, part: 1, parts: 2, data: halves[0].toString('base64'), part_sha256: sha(halves[0]) };
+    await call('macfiles_save', partArgs);
+    bp = await call('macfiles_save', { ...partArgs, part: 2, data: halves[1].toString('base64'), part_sha256: sha(halves[1]), file_sha256: sha(bin) });
+    const pBefore = fs.existsSync(B('02 - Suppliers/in parts.docx'));
+    bd = await call('macfiles_save', { path: `${SUP}/in parts.docx`, confirm_token: tokenIn(bp.text) });
+    add('Box: a file sent in parts is previewed after its last part and saved with the token; an identical save is named', /identical file is already there/.test(same1.text) && !pBefore && bd.ok && fs.readFileSync(B('02 - Suppliers/in parts.docx')).equals(bin), `${same1.text} | ${bp.text} | ${bd.text}`);
+    // Replacing.
+    r = await call('macfiles_save', { path: `${SUP}/from chat.txt`, text: 'SECOND VERSION' });
+    [bp, bd] = await twice('macfiles_save', { path: `${SUP}/from chat.txt`, text: 'SECOND VERSION', overwrite: true });
+    mk('Documents/other/third.txt', 'THIRD VERSION');
+    const [bp3, bd3] = await twice('macfiles_copy_move', { items: ['~/Documents/other/third.txt'], to: `${SUP}/from chat.txt`, action: 'copy', overwrite: true });
+    const held3 = (bd3.text.match(/batch (\S+_replaced_[0-9a-f]+)/) || [])[1] || 'none';
+    add('Box: a file is replaced only when asked, after a preview that says REPLACES; each previous version is held', !r.ok && /already exists/.test(r.text) && /REPLACES/.test(bp.text) && bd.ok && /REPLACES/.test(bp3.text) && bd3.ok && text(B('02 - Suppliers/from chat.txt')) === 'THIRD VERSION' && text(path.join(data, 'holding.noindex', held3, 'files', '1', 'from chat.txt')) === 'SECOND VERSION', `${r.text} | ${bd.text} | ${bd3.text}`);
+    fs.writeFileSync(B('02 - Suppliers/inner.txt'), 'INNER VERSION');
+    bp = await call('macfiles_copy_move', { items: [`${SUP}/inner.txt`], to: `${SUP}/from chat.txt`, action: 'move', overwrite: true });
+    const rBefore = text(B('02 - Suppliers/from chat.txt'));
+    bd = await call('macfiles_copy_move', { items: [`${SUP}/inner.txt`], to: `${SUP}/from chat.txt`, action: 'move', overwrite: true, confirm_token: tokenIn(bp.text) });
+    add('Box: replacing a file by another one of Box needs the preview and the yes too', /REPLACES/.test(bp.text) && rBefore === 'THIRD VERSION' && bd.ok && text(B('02 - Suppliers/from chat.txt')) === 'INNER VERSION' && /_replaced_/.test(bd.text), `${bp.text} | ${bd.text}`);
+    // Names Box does not take, refused before anything is written.
+    const badNames = ['bad\\name.txt', 'a:b.txt', '~temp.txt', 'x.tmp', 'old.bak', '0a1b2c3d', 'mail.pst', `${'n'.repeat(240)}.txt`.replace(/^/, 'é'.repeat(16))];
+    const badTries = [];
+    for (const n of badNames) badTries.push([n, await call('macfiles_save', { path: `${SUP}/${n}`, text: 'x' }), await call('macfiles_copy_move', { items: ['~/Desktop/note.txt'], to: `${SUP}/${n}`, action: 'copy' })]);
+    mk('Documents/Bad inside/ok.txt', 'OK'); mk('Documents/Bad inside/trailing .d/ x.txt', 'SPACE');
+    const badIn = await call('macfiles_copy_move', { items: ['~/Documents/Bad inside'], to: 'Box Drive/', action: 'copy' });
+    const badFolder = await call('macfiles_save', { folders: ['Box Drive/New A', 'Box Drive/half\\half'] });
+    const refusedName = /cannot go into Box under this name|temporary file|clutter|system file/;
+    add('Box: names that Box does not take are refused before writing (files, new folders, and items inside a folder)', badTries.every(([, x, y]) => !x.ok && !y.ok && refusedName.test(x.text) && refusedName.test(y.text)) && !badIn.ok && refusedName.test(badIn.text) && !badFolder.ok && !fs.existsSync(B('New A')), `${badTries.filter(([, x, y]) => x.ok || y.ok || !refusedName.test(x.text + y.text)).map(([n, x]) => `${n}: ${x.text}`).join(' | ')} | ${badIn.text} | ${badFolder.text}`);
+    // A folder where the user may only view.
+    fs.mkdirSync(B('View only')); fs.writeFileSync(B('View only/v.txt'), 'VIEW'); fs.chmodSync(B('View only'), 0o555);
+    const vo = [await call('macfiles_save', { path: 'Box Drive/View only/new.txt', text: 'x' }), await call('macfiles_copy_move', { items: ['~/Desktop/note.txt'], to: 'Box Drive/View only/', action: 'copy' }), await call('macfiles_save', { folders: ['Box Drive/View only/sub'] }), await call('macfiles_delete', { paths: ['Box Drive/View only/v.txt'] }), await call('macfiles_copy_move', { items: ['Box Drive/View only/v.txt'], to: 'Box Drive/View only/w.txt', action: 'move' })];
+    fs.chmodSync(B('View only'), 0o755);
+    add('Box: a folder shown as view only is refused before writing (save, copy, new folder, delete, rename)', vo.every((x) => !x.ok && /view only/.test(x.text)), vo.map((x) => x.text).join(' | '));
+    // New empty folders, several at once, and changes inside Box: straight.
+    r = await call('macfiles_save', { folders: ['Box Drive/Projects/2027/Offers', 'Box Drive/Projects/2027/Orders', '~/Documents/New one', '~/Documents/Projects'] });
+    add('folders: several new empty folders in one call, in Box and elsewhere, without a preview; one that exists is named', r.ok && ['Offers', 'Orders'].every((n) => fs.existsSync(B(`Projects/2027/${n}`))) && fs.existsSync(H('Documents/New one')) && /Already there:\n- ~\/Documents\/Projects/.test(r.text) && /uploaded/.test(r.text), r.text);
+    const ren = await call('macfiles_copy_move', { items: [`${SUP}/note 2.txt`], to: `${SUP}/renamed note.txt`, action: 'move' });
+    const mov = await call('macfiles_copy_move', { items: [`${SUP}/renamed note.txt`], to: 'Box Drive/Projects/2027/Offers/', action: 'move' });
+    const cpy = await call('macfiles_copy_move', { items: ['Box Drive/Projects/2027/Offers/renamed note.txt'], to: 'Box Drive/Projects/2027/Orders/', action: 'copy' });
+    add('Box: a rename, a move and a copy of a file within Box go straight and say whether they are uploaded', [ren, mov, cpy].every((x) => x.ok && /as uploaded/.test(x.text)) && text(B('Projects/2027/Offers/renamed note.txt')) === 'ANOTHER NOTE' && text(B('Projects/2027/Orders/renamed note.txt')) === 'ANOTHER NOTE' && !fs.existsSync(B('02 - Suppliers/note 2.txt')), [ren, mov, cpy].map((x) => x.text).join(' | '));
+    // Copying out, an online-only file included.
+    online(`${BOX}/02 - Suppliers/online terms.txt`, 0, 'ONLINE-TERMS-9031');
+    r = await call('macfiles_copy_move', { items: [`${SUP}/price list.txt`, `${SUP}/online terms.txt`], to: '~/Documents/From Box/', action: 'copy' });
+    const rnote = await call('macfiles_copy_move', { items: [`${SUP}/Meeting.boxnote`], to: '~/Documents/From Box/', action: 'copy' });
+    add('Box: files are copied out (an online-only one is fetched first); a Box Note is not, and the reply says why', r.ok && text(H('Documents/From Box/price list.txt')) === 'BOX-PRICE-LIST' && text(H('Documents/From Box/online terms.txt')) === 'ONLINE-TERMS-9031' && !rnote.ok && /website/.test(rnote.text), `${r.text} | ${rnote.text}`);
+    // Moves into and out of Box: a checked copy, then the original only by the click.
+    mk('Documents/other/into box.txt', 'INTO-BOX');
+    fs.writeFileSync(answer, 'yes');
+    [bp, bd] = await twice('macfiles_copy_move', { items: ['~/Documents/other/into box.txt'], to: `${SUP}/`, action: 'move' });
+    const stillHere = fs.existsSync(H('Documents/other/into box.txt')) && text(B('02 - Suppliers/into box.txt')) === 'INTO-BOX';
+    const rmi = await call('macfiles_delete', { paths: ['~/Documents/other/into box.txt'], confirm_token: tokenIn(bd.text) });
+    add('Box: a move into it is a preview, a checked copy, and then the original goes only with the click', /NOTHING HAS BEEN DONE/.test(bp.text) && bd.ok && /NOT deleted yet/.test(bd.text) && stillHere && rmi.ok && !fs.existsSync(H('Documents/other/into box.txt')), `${bp.text} | ${bd.text} | ${rmi.text}`);
+    r = await call('macfiles_copy_move', { items: [`${SUP}/into box.txt`], to: '~/Documents/From Box/', action: 'move' });
+    const stillBox = fs.existsSync(B('02 - Suppliers/into box.txt')) && text(H('Documents/From Box/into box.txt')) === 'INTO-BOX';
+    const rmo = await call('macfiles_delete', { paths: [`${SUP}/into box.txt`], confirm_token: tokenIn(r.text) });
+    add('Box: a move out of it is a checked copy, and then the original in Box goes only with the click', r.ok && /NOT deleted yet/.test(r.text) && /shares that Box folder/.test(r.text) && stillBox && rmo.ok && !fs.existsSync(B('02 - Suppliers/into box.txt')), `${r.text} | ${rmo.text}`);
+    // A whole folder into Box.
+    mk('Documents/Pack/a.txt', 'PACK-A'); mk('Documents/Pack/sub/b.txt', 'PACK-B'); mk('Documents/Pack/.hidden', 'HIDDEN-CONTENT');
+    [bp, bd] = await twice('macfiles_copy_move', { items: ['~/Documents/Pack'], to: 'Box Drive/Projects/', action: 'copy' });
+    add('Box: a folder is copied in after its preview, without its hidden items', /Left out of the copy/.test(bp.text) && bd.ok && text(B('Projects/Pack/sub/b.txt')) === 'PACK-B' && !fs.existsSync(B('Projects/Pack/.hidden')), `${bp.text} | ${bd.text}`);
+    // A batch that stops half-way names what had already gone into Box.
+    mk('Documents/other/stop 1.txt', 'STOP-1'); mk('Documents/other/stop 2.txt', 'STOP-2');
+    const shut2 = H('Documents/other/stop 2.txt'); fs.chmodSync(shut2, 0o000);
+    let shut2Reads = true; try { fs.readFileSync(shut2); } catch { shut2Reads = false; }
+    const [, half] = await twice('macfiles_copy_move', { items: ['~/Documents/other/stop 1.txt', '~/Documents/other/stop 2.txt'], to: 'Box Drive/Stop/', action: 'copy' });
+    fs.chmodSync(shut2, 0o644);
+    if (shut2Reads) notRun.push('the test of a batch into Box that stops half-way. Why: this Mac read a file without permissions (the self-check may be running with administrator rights).');
+    else add('Box: a batch that stops half-way names what had already gone into Box, and whether it is uploaded', !half.ok && /stopped there/.test(half.text) && /- Box Drive\/Stop\/stop 1\.txt/.test(half.text) && /as uploaded/.test(half.text) && text(B('Stop/stop 1.txt')) === 'STOP-1', half.text);
+    // The proof of upload: anything else than "uploaded" is never said to be in Box, and the status names it.
+    const proofs = [];
+    for (const [i, state] of ['waiting', 'uploading', 'unknown', 'error'].entries()) {
+      upload(state);
+      mk(`Documents/other/up ${i}.txt`, `UP-${i}`);
+      const [, d] = await twice('macfiles_copy_move', { items: [`~/Documents/other/up ${i}.txt`], to: 'Box Drive/Uploads/', action: 'copy' });
+      proofs.push(d.ok && !/as uploaded\./.test(d.text) && (state === 'error' ? /NOT UPLOADED/ : /WAITING TO UPLOAD: Box Drive\/Uploads\/up/).test(d.text));
+    }
+    const st1 = await call('macfiles_status');
+    upload('uploaded');
+    const st2 = await call('macfiles_status');
+    add('Box: what Box Drive does not show as uploaded is reported as waiting, never as being in Box; the status names it until it is uploaded', proofs.every(Boolean) && [0, 1, 2, 3].every((i) => st1.text.includes(`Uploads/up ${i}.txt`)) && /Nothing that Mac Files put into Box Drive is waiting/.test(st2.text), `${proofs.join(',')} | ${st1.text.split('\n').filter((l) => /Not yet in Box/.test(l))}`);
+    // Deleting in Box: fetched first, held, with the click; and back again.
+    online(`${BOX}/02 - Suppliers/online old.txt`, 0, 'ONLINE-OLD-5518');
+    r = await call('macfiles_delete', { paths: [`${SUP}/price list.txt`, `${SUP}/online old.txt`] });
+    const w2 = windowsSoFar().length;
+    bd = await call('macfiles_delete', { paths: [`${SUP}/price list.txt`, `${SUP}/online old.txt`], confirm_token: tokenIn(r.text) });
+    const bb = (bd.text.match(/batch (\S+_deleted_[0-9a-f]+)/) || [])[1] || 'none';
+    const heldAt = (n, f) => text(path.join(data, 'holding.noindex', bb, 'files', n, f));
+    add('Box: a delete fetches what is online only, holds everything for 30 days, and asks for the click (preview and window name the shared folder)', /shares that Box folder/.test(r.text) && /everyone who shares/.test(windowsSoFar().slice(w2)) && bd.ok && !fs.existsSync(B('02 - Suppliers/price list.txt')) && !fs.existsSync(B('02 - Suppliers/online old.txt')) && heldAt('1', 'price list.txt') === 'BOX-PRICE-LIST' && heldAt('2', 'online old.txt') === 'ONLINE-OLD-5518', `${r.text} | ${bd.text}`);
+    upload('waiting');
+    r = await call('macfiles_restore', { batch: bb });
+    upload('uploaded');
+    add('Box: a restore puts the items back in the same Box folder and says whether they are uploaded', r.ok && text(B('02 - Suppliers/price list.txt')) === 'BOX-PRICE-LIST' && text(B('02 - Suppliers/online old.txt')) === 'ONLINE-OLD-5518' && /WAITING TO UPLOAD/.test(r.text), r.text);
+    fs.writeFileSync(answer, 'no');
+    [, bd] = await twice('macfiles_delete', { paths: [`${SUP}/price list.txt`] });
+    fs.writeFileSync(answer, 'yes');
+    fs.writeFileSync(path.join(standIns, 'fetch.txt'), 'offline');
+    const w3 = windowsSoFar().length;
+    const [, off] = await twice('macfiles_delete', { paths: [`${SUP}/offline quote.txt`] });
+    const noWindow = windowsSoFar().length === w3;
+    fs.rmSync(path.join(standIns, 'fetch.txt'));
+    const note = await call('macfiles_delete', { paths: [`${SUP}/Meeting.boxnote`] });
+    add('Box: "Keep" deletes nothing; what cannot be fetched is not deleted ("try again later"); a Box Note is not deleted', !bd.ok && fs.existsSync(B('02 - Suppliers/price list.txt')) && !off.ok && /could not be fetched/.test(off.text) && /try again later/.test(off.text) && noWindow && fs.existsSync(B('02 - Suppliers/offline quote.txt')) && !note.ok && /website/.test(note.text) && fs.existsSync(B('02 - Suppliers/Meeting.boxnote')), `${bd.text} | ${off.text} | ${note.text}`);
+    // Above the limit: a question first; a yes fetches and holds; a no goes to Box's trash only, said in the preview and the window.
+    online(`${BOX}/Large/one.bin`, 2 * 1024 * 1024); online(`${BOX}/Large/two.bin`, 2 * 1024 * 1024);
+    const big1 = ['Box Drive/Large/one.bin']; const big2 = ['Box Drive/Large/two.bin'];
+    const q = await call('macfiles_delete', { paths: big1 }, asker2);
+    const [, yes] = await twice('macfiles_delete', { paths: big1, download: true }, asker2);
+    const small = await call('macfiles_delete', { paths: [`${SUP}/price list.txt`], box_trash_only: true }, asker2);
+    const w4 = windowsSoFar().length;
+    const noPre = await call('macfiles_delete', { paths: big2, box_trash_only: true }, asker2);
+    const mixed = await call('macfiles_delete', { paths: big2, download: true, confirm_token: tokenIn(noPre.text) }, asker2);
+    const no = await call('macfiles_delete', { paths: big2, box_trash_only: true, confirm_token: tokenIn(noPre.text) }, asker2);
+    const win4 = windowsSoFar().slice(w4);
+    await asker2.close();
+    const yb = (yes.text.match(/batch (\S+_deleted_[0-9a-f]+)/) || [])[1] || 'none';
+    add('Box: above the limit a delete asks before downloading; with a yes the item is held', q.ok && /NOTHING HAS BEEN DELETED/.test(q.text) && /box_trash_only/.test(q.text) && !/confirm_token "/.test(q.text) && yes.ok && fs.existsSync(path.join(data, 'holding.noindex', yb, 'files', '1', 'one.bin')) && !fs.existsSync(B('Large/one.bin')), `${q.text} | ${yes.text}`);
+    add('Box: with a no the item goes to Box\'s trash only, which the preview, the window and the reply say; never for what can be held', !small.ok && /BOX'S TRASH ONLY/.test(noPre.text) && /NOT kept/.test(noPre.text) && !mixed.ok && no.ok && /NOT kept by Mac Files/.test(no.text) && !/To put/.test(no.text) && /Box's trash only/.test(win4) && !fs.existsSync(B('Large/two.bin')) && fs.existsSync(B('02 - Suppliers/price list.txt')), `${small.text} | ${noPre.text} | ${mixed.text} | ${no.text} | ${win4}`);
+    // The access levels of Box.
+    const roBox = await start({ MACFILES_DATA_DIR: boxSettings('data-box-read', 'read-only') });
+    const ro = [await call('macfiles_save', { path: `${SUP}/ro.txt`, text: 'x' }, roBox), await call('macfiles_save', { folders: ['Box Drive/RO'] }, roBox), await call('macfiles_copy_move', { items: ['~/Desktop/note.txt'], to: 'Box Drive/RO/', action: 'copy' }, roBox), await call('macfiles_delete', { paths: [`${SUP}/price list.txt`] }, roBox), await call('macfiles_copy_move', { items: [`${SUP}/price list.txt`], to: '~/Desktop/', action: 'move' }, roBox)];
+    const roRead = await call('macfiles_read', { path: `${SUP}/price list.txt` }, roBox);
+    await roBox.close();
+    const dBox = await start({ MACFILES_DATA_DIR: boxSettings('data-box-dest', 'destination') });
+    const dd = [await call('macfiles_save', { path: `${SUP}/d.txt`, text: 'x' }, dBox), await call('macfiles_copy_move', { items: ['~/Desktop/plain.txt'], to: `${SUP}/`, action: 'move' }, dBox), await call('macfiles_copy_move', { items: ['~/Desktop/plain.txt'], to: `${SUP}/note.txt`, action: 'copy', overwrite: true }, dBox), await call('macfiles_copy_move', { items: [`${SUP}/price list.txt`], to: '~/Desktop/', action: 'copy' }, dBox)];
+    mk('Desktop/only in.txt', 'ONLY-IN');
+    const [dp, din] = await twice('macfiles_copy_move', { items: ['~/Desktop/only in.txt'], to: `${SUP}/`, action: 'copy' }, dBox);
+    await dBox.close();
+    add('Box: read only and destination only in the settings are kept to (destination only still copies in, with the preview)', ro.every((x) => !x.ok) && roRead.ok && dd.every((x) => !x.ok) && !fs.existsSync(H('Desktop/price list.txt')) && /NOTHING HAS BEEN DONE/.test(dp.text) && din.ok && text(B('02 - Suppliers/only in.txt')) === 'ONLY-IN', [...ro, ...dd, din].map((x) => x.text).join(' | '));
+
+    // ---- The pick-up from Tresorit Files' transfer folder ----
+    const TF = '~/TresoritConnector/transfer';
+    mk('TresoritConnector/transfer/export.txt', 'FROM-TRESORIT-6604'); mk('TresoritConnector/transfer/sub/deep.txt', 'CONNECTOR-CONTENT');
+    mk('TresoritConnector/transfer/.hidden.txt', 'HIDDEN-CONTENT'); mk('TresoritConnector/transfer/wallet.txt', 'WALLET-CONTENT'); mk('TresoritConnector/settings.txt', 'CONNECTOR-CONTENT');
+    fs.symlinkSync(H('Tresors/Private Files/secret.txt'), H('TresoritConnector/transfer/link.txt'));
+    const snapshot = () => JSON.stringify(['TresoritConnector/transfer', 'TresoritConnector/transfer/sub', 'Tresors/Private Files'].map((d) => fs.readdirSync(H(d)).sort().map((n) => { const s = fs.lstatSync(H(`${d}/${n}`)); return [n, s.size, s.mtimeMs, s.ino]; })));
+    const before = snapshot();
+    const offList = await call('macfiles_list', { path: TF });
+    const offCopy = await call('macfiles_copy_move', { items: [`${TF}/export.txt`], to: '~/Documents/Picked/', action: 'copy' });
+    add('the pick-up: switched off (as it is by default), the transfer folder is refused', [offList, offCopy].every((x) => !x.ok && /switched off/.test(x.text)) && !fs.existsSync(H('Documents/Picked')), `${offList.text} | ${offCopy.text}`);
+    const pickData = path.join(run, 'data-pick'); fs.mkdirSync(pickData, { recursive: true });
+    fs.writeFileSync(path.join(pickData, 'settings.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(data, 'settings.json'), 'utf8')), tresorit_transfer: true }));
+    const pick = await start({ MACFILES_DATA_DIR: pickData });
+    const pl = await call('macfiles_list', { path: TF }, pick);
+    const pc = await call('macfiles_copy_move', { items: [`${TF}/export.txt`], to: '~/Documents/Picked/', action: 'copy' }, pick);
+    const [pbp, pbd] = await twice('macfiles_copy_move', { items: [`${TF}/export.txt`], to: 'Box Drive/Picked/', action: 'copy' }, pick);
+    add('the pick-up: switched on, its files are listed and copied out; into Box with the preview and the yes', pl.ok && /export\.txt/.test(pl.text) && !/wallet|hidden\.txt|sub\/|link\.txt/.test(pl.text) && pc.ok && text(H('Documents/Picked/export.txt')) === 'FROM-TRESORIT-6604' && /NOTHING HAS BEEN DONE/.test(pbp.text) && pbd.ok && text(B('Picked/export.txt')) === 'FROM-TRESORIT-6604', `${pl.text} | ${pc.text} | ${pbp.text} | ${pbd.text}`);
+    const no1 = [];
+    for (const p of [`${TF}/sub/deep.txt`, `${TF}/sub`, TF, `${TF}/.hidden.txt`, `${TF}/wallet.txt`, `${TF}/link.txt`, `${TF}/../settings.txt`, '~/TresoritConnector/logs/a.log', `${TF}/link.txt/../../settings.txt`]) no1.push(await call('macfiles_copy_move', { items: [p], to: '~/Documents/Picked 2/', action: 'copy' }, pick));
+    no1.push(await call('macfiles_copy_move', { items: [`${TF}/export.txt`], to: '~/Documents/Picked 2/', action: 'move' }, pick));
+    no1.push(await call('macfiles_copy_move', { items: ['~/Desktop/plain.txt'], to: `${TF}/`, action: 'copy' }, pick));
+    no1.push(await call('macfiles_copy_move', { items: [`${TF}/export.txt`], to: '~/Tresors/Private Files/', action: 'copy' }, pick));
+    no1.push(await call('macfiles_copy_move', { items: [`${TF}/export.txt`], to: `${TF}/copy.txt`, action: 'copy' }, pick));
+    no1.push(await call('macfiles_save', { path: `${TF}/new.txt`, text: 'x' }, pick));
+    no1.push(await call('macfiles_save', { folders: [`${TF}/new`] }, pick));
+    no1.push(await call('macfiles_delete', { paths: [`${TF}/export.txt`] }, pick));
+    no1.push(await call('macfiles_read', { path: `${TF}/export.txt` }, pick));
+    no1.push(await call('macfiles_find', { name: 'export', in: TF }, pick));
+    const pf = await call('macfiles_find', { name: 'deep' }, pick);
+    await pick.close();
+    add('the pick-up: files directly in the folder only (no subfolder, link, hidden or kept-out item), never a write, move or delete there, never into Tresorit', no1.every((x) => !x.ok) && /0 found/.test(pf.text) && !no1.some((x) => secrets.test(x.text)) && !fs.existsSync(H('Documents/Picked 2')) && snapshot() === before, no1.map((x, i) => `${i}: ${x.ok} ${x.text.slice(0, 80)}`).join(' | '));
+
+    }
+
     // ---- The log ----
     const logDir = path.join(data, 'logs');
     const logText = fs.readdirSync(logDir).map((f) => fs.readFileSync(path.join(logDir, f), 'utf8')).join('');
     add('log: one line per action (list, find, read, save, copy, move, delete, restore, clear, refusal)', ['LIST', 'FIND', 'READ', 'SAVE', 'COPY', 'MOVE', 'DEL-ASK', 'DEL-NO', 'DELETE', 'RESTORE', 'CLEAR-ASK', 'CLEAR-NO', 'CLEARED', 'REFUSED'].every((k) => logText.includes(`| ${k.padEnd(8)} |`)), logText.slice(-300));
     add('log: never file contents, never passwords', !logText.includes(`SAVED-CONTENT-${unique}`) && !logText.includes('NOTE-TEXT-4471') && !logText.includes(FIXTURE_PASSWORD) && !secrets.test(logText), '');
     // No run permission on anything the connector wrote.
-    const written = [saved, H('Desktop/from chat.docx'), H('Library/CloudStorage/Box-Box/02 - Suppliers/note.txt')];
+    const written = [saved, H('Desktop/from chat.docx'), H(`${BOX}/02 - Suppliers/note.txt`)];
     add('no run permission set by any write', written.every((f) => fs.existsSync(f) && (fs.statSync(f).mode & 0o111) === 0), written.map((f) => (fs.existsSync(f) ? fs.statSync(f).mode.toString(8) : 'missing')).join(' '));
     // Outside a self-check run the stand-ins and test settings are ignored: a copy of the connector on the made-up
     // home folder but with its data folder elsewhere does not use them, and stays read-only by its own gate.
@@ -702,7 +970,7 @@ export async function runSelfCheck({ keepScratch = false } = {}) {
     ...notRun.map((n) => `Not run: ${n}`),
     perms.length ? `macOS permissions to switch on (System Settings > Privacy & Security > Files and Folders): ${perms.join('; ')}.` : 'macOS permissions: every place in the settings that exists can be opened.',
     missing.length ? `Places in the settings that do not exist on this Mac: ${missing.join('; ')}.` : '',
-    passed ? (keepOutConfirmed() ? 'Mac Files may now save, copy, move, delete and restore on this Mac.' : 'Mac Files stays read-only on this Mac until its keep-out list is confirmed: show the user the list (macfiles_status) and, when they want, call macfiles_status with confirm_keep_out true; they click Confirm in the window on the Mac.') : `Mac Files stays read-only on this Mac. The scratch folder is kept for a look: ${run}`,
+    passed ? (reachConfirmed() ? 'Mac Files may now save, copy, move, delete and restore on this Mac.' : 'Mac Files stays read-only on this Mac until what it may reach is confirmed: show the user the places, their access and the keep-out list (macfiles_status) and, when they want, call macfiles_status with confirm_reach true; they click Confirm in the window on the Mac.') : `Mac Files stays read-only on this Mac. The scratch folder is kept for a look: ${run}`,
   ].filter(Boolean);
   return { passed, text: lines.join('\n') };
 }

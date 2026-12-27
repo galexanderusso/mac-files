@@ -29,13 +29,15 @@ export async function saveManifest(batch) {
 
 // Moves one item into the batch. Same disk: a rename. Another disk: a copy, compared file for file with the original
 // (folders too, hidden files included), and only then is the original removed.
+// An item in Box Drive is always copied and compared too, so that it is safely held before it leaves Box.
 export async function holdItem(batch, abs, extra = {}) {
+  const place = fence.placeOf(abs);
   const slot = String(batch.items.length + 1);
   const dest = path.join(batch.dir, 'files', slot, path.basename(abs));
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   const st = await fsp.lstat(abs);
   try {
-    if (OTHER_DISK) throw Object.assign(new Error('another disk (self-check)'), { code: 'EXDEV' });
+    if (OTHER_DISK || (place && place.box)) throw Object.assign(new Error('to be copied'), { code: 'EXDEV' });
     await fsp.rename(abs, dest);
   } catch (e) {
     if (e.code !== 'EXDEV') throw e;

@@ -1,23 +1,26 @@
 // Tools: macfiles_delete and macfiles_restore.
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { fence, log, fsp, path, fmtSize, requireChecked, HOLDING_DAYS, HOME, TOKEN_TTL_MS, UserError } from '../core/setup.js';
+import { fence, log, fsp, path, fmtSize, requireChecked, oneAtATime, HOLDING_DAYS, HOME, TOKEN_TTL_MS, UserError } from '../core/setup.js';
 import { askOnMac } from '../lib/mac.js';
 import { safeShown } from '../lib/fence.js';
 import { resolveItem } from '../core/where.js';
-import { checkTargets, previewText, makeToken, askTail, carryOut } from '../core/deleting.js';
+import { checkTargets, boxQuestion, previewText, makeToken, askTail, carryOut } from '../core/deleting.js';
 import { readBatches, freeName, saveManifest } from '../core/holding.js';
+import { requireBoxTakes, uploadProof } from '../core/box.js';
 import { tool, DESTRUCTIVE } from '../core/server.js';
 
 tool('macfiles_delete', {
   title: 'Delete (needs the user\'s click on the Mac)',
-  description: 'Delete files or folders. EVERY DELETE NEEDS THE USER\'S CLICK ON THE MAC. Step 1: call with the paths; nothing is deleted, you get a preview and a confirm_token. Step 2: show the preview to the user and ask; only after an explicit yes call again with the same paths and the confirm_token. A window then opens on the Mac and nothing is deleted unless the user clicks Delete there. Items go to the holding area for 30 days (items in iCloud Drive to iCloud\'s Recently Deleted, not downloaded) and can be put back with macfiles_restore. Nothing in Box Drive is ever deleted.',
+  description: 'Delete files or folders. EVERY DELETE NEEDS THE USER\'S CLICK ON THE MAC. Step 1: call with the paths; nothing is deleted, you get a preview and a confirm_token. Step 2: show the preview to the user and ask; only after an explicit yes call again with the same paths and the confirm_token. A window then opens on the Mac and nothing is deleted unless the user clicks Delete there. Items go to the holding area for 30 days (items in iCloud Drive to iCloud\'s Recently Deleted, not downloaded) and can be put back with macfiles_restore. Items in Box Drive are kept the same way: online-only ones are downloaded first, and above 100 MB you get a question to put to the user. If one cannot be downloaded, the delete is refused.',
   inputSchema: {
     paths: z.array(z.string()).min(1).max(500),
     confirm_token: z.string().optional().describe('From the preview. Only after the user has said yes to this exact list.'),
+    download: z.boolean().default(false).describe('Only after the user agreed: download items in Box that are online only and together exceed 100 MB, so that they can be kept'),
+    box_trash_only: z.boolean().default(false).describe('Only when the user said no to that download: those items go to Box\'s own trash and are NOT kept by Mac Files'),
   },
   annotations: DESTRUCTIVE,
-}, async ({ paths, confirm_token }, extra) => {
+}, async ({ paths, confirm_token, download, box_trash_only }, extra) => {
   requireChecked('Deleting');
   const ts = [];
   for (const p of paths) {
@@ -26,6 +29,8 @@ tool('macfiles_delete', {
     ts.push(t);
   }
   const list = await checkTargets(ts);
+  const ask = boxQuestion(list, { download, trashOnly: box_trash_only });
+  if (ask) return ask;
   if (!confirm_token) {
     const token = makeToken(list);
     log('DEL-ASK', list.map((t) => t.shown).join('; '), `preview only: ${list.length} item(s)`);
@@ -144,18 +149,8 @@ async function clearHolding(batches, which, token, signal) {
   ].join('\n');
 }
 
-tool('macfiles_restore', {
-  title: 'Put back from the holding area',
-  description: 'Without a batch: show what is in the holding area (deleted items, previous versions of replaced files, originals of moves to another disk), newest first. With a batch: put its items back where they were (or only the items named). If something now stands in that place, the item comes back beside it under the name "... (restored)". Items that went to iCloud\'s Recently Deleted are put back from there, on the Mac that deleted them. With clear true and a batch (or "all"): remove those items from the holding area FOR GOOD before their 30 days, to free space. EVERY CLEAR NEEDS THE USER\'S CLICK ON THE MAC: step 1 gives a preview and a confirm_token; show it to the user and ask; only after an explicit yes call again with the token; a window then opens on the Mac and nothing is removed unless the user clicks "Remove for good". Cleared items cannot be put back. Items in iCloud\'s Recently Deleted are left to iCloud.',
-  inputSchema: {
-    batch: z.string().optional().describe('The batch name, e.g. "2026-12-02_160301_deleted_a1b2c3"'),
-    items: z.array(z.string()).optional().describe('Only these items of the batch (as shown in the list)'),
-    limit: z.number().int().min(1).max(100).default(20),
-    clear: z.boolean().default(false).describe('Remove the batch (or "all") from the holding area for good, after a preview, the user\'s yes and their click on the Mac'),
-    confirm_token: z.string().optional().describe('With clear: from the preview. Only after the user has said yes to it.'),
-  },
-  annotations: DESTRUCTIVE,
-}, async ({ batch, items, limit, clear, confirm_token }, extra) => {
+// written: receives what was put back into Box Drive, for the proof of upload afterwards.
+async function restore({ batch, items, limit, clear, confirm_token }, extra, written) {
   const batches = await readBatches();
   if (clear) {
     if (!batch) throw new UserError('Say which batch to clear, or "all". Nothing was removed.');
@@ -185,16 +180,18 @@ tool('macfiles_restore', {
     try {
       // The place it comes back to must still be one Mac Files may change.
       const t = fence.resolve(it.from);
-      if (t.place.access !== 'full') throw new UserError(`"${t.place.name}" is not a place Mac Files may change now`);
+      if (t.place.access !== 'full' ) throw new UserError(`"${t.place.name}" is not a place Mac Files may change now`);
       const from = await sourceOf(b, it, t);
       let st;
       try { st = await fsp.lstat(from); } catch { throw new UserError(it.trash ? 'it is no longer in the Trash on this Mac (the Trash may have been emptied); look in iCloud.com\'s Recently Deleted' : 'it is no longer in the holding area'); }
       if (st.isSymbolicLink()) throw new UserError('what lies there now is a link; nothing was touched');
+      if (t.place.box) await requireBoxTakes(t.abs, { isFolder: st.isDirectory(), own: false, nothing: 'It was not put back' });
       let to = t.abs;
       let renamed = false;
       try { await fsp.lstat(to); to = await freeName(to, 'restored'); renamed = true; } catch (e) { if (e.code !== 'ENOENT') throw e; }
       await fsp.mkdir(path.dirname(to), { recursive: true });
       await fsp.rename(from, to);
+      if (t.place.box) written.push(to);
       done.push(`${fence.show(to)}${renamed ? ` (something already stood at ${it.shown}, so it came back beside it)` : ''}`);
     } catch (e) { failed.push(`${it.shown}: ${e.message}`); keep.push(it); }
   }
@@ -205,5 +202,22 @@ tool('macfiles_restore', {
     ...done.map((d) => `- ${d}`),
     ...(failed.length ? ['Not put back:', ...failed.map((f) => `- ${f}`)] : []),
   ].join('\n');
-}, { change: true });
+}
+
+tool('macfiles_restore', {
+  title: 'Put back from the holding area',
+  description: 'Without a batch: show what is in the holding area (deleted items, previous versions of replaced files, originals of moves), newest first. With a batch: put its items back where they were (or only the items named). If something now stands in that place, the item comes back beside it under the name "... (restored)". Items that went to iCloud\'s Recently Deleted are put back from there, on the Mac that deleted them. With clear true and a batch (or "all"): remove those items from the holding area FOR GOOD before their 30 days, to free space. EVERY CLEAR NEEDS THE USER\'S CLICK ON THE MAC: step 1 gives a preview and a confirm_token; show it to the user and ask; only after an explicit yes call again with the token; a window then opens on the Mac and nothing is removed unless the user clicks "Remove for good". Cleared items cannot be put back. Items in iCloud\'s Recently Deleted are left to iCloud.',
+  inputSchema: {
+    batch: z.string().optional().describe('The batch name, e.g. "2026-12-02_160301_deleted_a1b2c3"'),
+    items: z.array(z.string()).optional().describe('Only these items of the batch (as shown in the list)'),
+    limit: z.number().int().min(1).max(100).default(20),
+    clear: z.boolean().default(false).describe('Remove the batch (or "all") from the holding area for good, after a preview, the user\'s yes and their click on the Mac'),
+    confirm_token: z.string().optional().describe('With clear: from the preview. Only after the user has said yes to it.'),
+  },
+  annotations: DESTRUCTIVE,
+}, async (args, extra) => {
+  const written = [];
+  const text = await oneAtATime(() => restore(args, extra, written), 'macfiles_restore', extra && extra.signal);
+  return [text, ...await uploadProof(written)].join('\n');
+});
 
