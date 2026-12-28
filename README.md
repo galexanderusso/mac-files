@@ -1,3 +1,5 @@
+<img src="connector/icon.png" width="96" alt="Mac Files icon">
+
 # Mac Files: a connector between Claude and the everyday folders on your Mac
 
 Lets Claude work with Desktop, Downloads, Documents, iCloud Drive and Box Drive on your Mac: find files by name, type
